@@ -130,7 +130,7 @@ OpenAI provider encode/decode。`run/0` 现在输出统一汇总表，单场景�
 基线数据：[`benchmarks/BASELINE.md`](benchmarks/BASELINE.md)。
 核心场景提交：`42d8bd8`。
 
-### 运行时加固第二轮 — 批次 A–D 全部实施完成（未提交）
+### 运行时加固第二轮 — 批次 A–D 全部实施完成
 
 > 设计文档：[`designs/runtime_hardening_round2.md`](designs/runtime_hardening_round2.md)
 > 执行清单：[`tasks/runtime_hardening_round2.md`](tasks/runtime_hardening_round2.md)

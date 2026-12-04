@@ -2,6 +2,63 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 格式。
 
+## [2.1.0] - 2026-12-04
+
+### Added
+
+- 新增 `beamai_proc`（beamai_core）：统一的子进程生命周期工具——link + monitor 起
+  子进程，等待窗口内临时 `trap_exit` 并按调用方原 trap 标志模拟外来 `'EXIT'`，
+  unlink 后再 kill，结束时清 `'EXIT'` 并恢复标志。工具超时、`gather_timeout` /
+  `batch_timeout` 到点、`timeout_filter` 超时或调用方被 kill 时，handler 进程树
+  一并退出，不再泄漏。
+- HTTP 连接池异步建连：不再在池进程里同步 `gun:await_up`，建连期间的等待者由
+  `gun_up` / 超时 / `'DOWN'` 唤醒；借用方纳入监控，借用方退出即关闭连接并释放
+  名额；非法 URL 返回 `{error, {invalid_url, _}}`（此前会让池进程崩溃重启）。
+- HITL 暂停原子认领：`pause_store` 新增可选回调 `pause_take/2` 与 `pause_exists/2`
+  （ETS / DETS 已实现）。并发 resume 同一会话只有一个成功，被批准的工具只执行
+  一次；续跑出错或抛异常时把快照存回。
+- 子 agent 生命周期管理：manager 监控调用方，子 agent 缺省 TTL，`await/2` 遇管理器
+  退出立即返回；新增 `result/2`、`kill/2`、`restart/2`（owner 校验），管理工具
+  缺省 `result_ttl` 1 小时。
+- 流式总时限 `stream_timeout`（与空闲超时 `timeout` 分开），到点返回
+  `{request_failed, stream_timeout}`。
+- `stream_chat` 支持在**首个事件交给回调之前**重试（`beamai_llm_retry` 新增可选
+  `can_retry` 回调），此后不再重试，避免调用方收到重复 token。
+- SSE 未完成行缓冲上限（缺省 16 MB，`max_sse_buffer`），超出返回
+  `{invalid_response, {sse_buffer_overflow, Size}}`。
+- ETS 会话记忆新增 `max_messages` 选项：每会话只保留最近 N 条，裁剪后连带删除开头
+  孤立的 tool 结果。
+- 基准新增场景：预填 1000 条历史、IO 型工具并发 vs 串行、建连阻塞下的池获取、
+  并发路径纯开销；`benchmarks/BASELINE.md` 补第二轮对比。
+
+### Fixed
+
+- 工具 / `timeout_filter` / 并发 tool worker / 批级 worker 的 handler 子进程在超时
+  或被 kill 后不再残留；工具代码 `spawn_link` 的子进程崩溃仍只算该工具的 error。
+- gun 适配器按接收结果决定连接去向：只有完整读完（收到 `fin`）才归还连接，超时 /
+  提前结束 / `gun_error` / 没读完的错误响应一律关闭并 flush 信箱。
+- SSE 解析接受 `data:` 冒号后无空格（DashScope 原生流）与 CRLF；`beamai_sse` 同样
+  归一 CRLF、只去一个前导空格，并支持缓冲上限。
+- 流式非 2xx 读错误正文到 `fin`（上限 64 KB），返回与同步路径同形的
+  `{http_error, Status, Body, Headers}`，Retry-After 照旧提取；其余错误归一为
+  `{request_failed, _}`。
+- 截断流不再报 complete：没有 `finish_reason` 且没有 `[DONE]` 时按 `length_limit`
+  收尾；流中途的 `error` 事件返回 `{error, {api_error, _}}`。
+- Agent 事件计数器改为每个 run 新建（同一 State 并发 run 不再互相清零）；暂停
+  快照带 `run_id` 与事件序号，跨进程续跑接着编号。
+- 暂停快照检查真正识别 fun / pid / ref / port；ETS 暂停存储补 prune；timeline 拒绝
+  成环的 fork，ancestry 防死循环。
+
+### Changed
+
+- 并发 tool worker 声明自己是"可丢弃的单工具 worker"，未声明 timeout 的 handler
+  直接在本进程内联执行，省掉一层 spawn 与两次消息拷贝；故障单元不变。
+- `memory_filter` 改为 LLM 成功后才把 delta 与回复一起写入，LLM 失败不再留下没有
+  回复的重复用户消息。
+- ETS 会话记忆改 `ordered_set` 逐条存储 `{{ConvId, Seq}, Msg}`，读在调用方直接
+  `ets:select`；DETS 按序号逐个 lookup / delete，不再全表 match。
+- telemetry `dispatch` 只读一次配置，无 handler 时直接返回、不构建事件 map。
+
 ## [2.0.2] - 2026-10-23
 
 ### Added

@@ -1,7 +1,7 @@
 # TASK: BeamAI 运行时加固第二轮
 
 > 设计文档：[`designs/runtime_hardening_round2.md`](../designs/runtime_hardening_round2.md)
-> 状态：批次 A–D 全部实施完成（未提交）
+> 状态：批次 A–D 全部实施完成
 > 原则：每一批都带"让它出错"的测试（超时 / kill / 并发），不只测正常路径。公共 API 形状不变。
 
 ## 当前基线（2026-12-03，HEAD 4d6181c）
