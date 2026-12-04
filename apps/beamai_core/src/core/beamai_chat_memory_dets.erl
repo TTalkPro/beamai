@@ -84,16 +84,20 @@ init([Name, #{file := File}]) ->
     end.
 
 handle_call({mem_get, ConvId}, _From, #state{table = T} = State) ->
-    Pairs = dets:match(T, {{msg, ConvId, '$1'}, '$2'}),
-    Sorted = lists:keysort(1, [{Seq, Msg} || [Seq, Msg] <- Pairs]),
-    {reply, [Msg || {_Seq, Msg} <- Sorted], State};
+    %% 以前用 dets:match 部分绑定键：DETS 是哈希表，只能遍历整个文件（所有会话的
+    %% 所有消息）。已经有 {seq, ConvId} 计数，按 0..N-1 逐个 lookup，只碰本会话。
+    N = next_seq(T, ConvId),
+    Msgs = lists:flatmap(fun(Seq) ->
+        case dets:lookup(T, {msg, ConvId, Seq}) of
+            [{_, Msg}] -> [Msg];
+            [] -> []
+        end
+    end, lists:seq(0, N - 1)),
+    {reply, Msgs, State};
 handle_call({mem_add, _ConvId, []}, _From, State) ->
     {reply, ok, State};
 handle_call({mem_add, ConvId, NewMsgs}, _From, #state{table = T} = State) ->
-    Seq0 = case dets:lookup(T, {seq, ConvId}) of
-        [{_, Next}] -> Next;
-        [] -> 0
-    end,
+    Seq0 = next_seq(T, ConvId),
     {Objects, SeqN} = lists:mapfoldl(
         fun(Msg, Seq) -> {{{msg, ConvId, Seq}, Msg}, Seq + 1} end,
         Seq0, NewMsgs),
@@ -101,7 +105,9 @@ handle_call({mem_add, ConvId, NewMsgs}, _From, #state{table = T} = State) ->
     ok = dets:sync(T),
     {reply, ok, State};
 handle_call({mem_clear, ConvId}, _From, #state{table = T} = State) ->
-    ok = dets:match_delete(T, {{msg, ConvId, '_'}, '_'}),
+    %% 同理：按序号逐个删，不全表 match
+    lists:foreach(fun(Seq) -> ok = dets:delete(T, {msg, ConvId, Seq}) end,
+                  lists:seq(0, next_seq(T, ConvId) - 1)),
     ok = dets:delete(T, {seq, ConvId}),
     ok = dets:sync(T),
     {reply, ok, State};
@@ -118,6 +124,13 @@ terminate(_Reason, #state{table = T}) ->
 %%====================================================================
 %% 内部函数
 %%====================================================================
+
+%% @private 该会话的下一个序号（= 已存消息数）
+next_seq(T, ConvId) ->
+    case dets:lookup(T, {seq, ConvId}) of
+        [{_, Next}] -> Next;
+        [] -> 0
+    end.
 
 %% @private DETS 的 file 选项只收 string
 to_list(File) when is_binary(File) -> binary_to_list(File);

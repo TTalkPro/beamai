@@ -10,9 +10,13 @@
 %%% beamai_memory_provider 显式编排记忆（见该模块）。两者互不影响。
 %%%
 %%% 把会话历史管理收敛到**单个** around_chat hook（delta 模式）：
-%%% - 前置（调 LLM 前）：读 context 的 conversation_id，把本轮 delta 存入 store，
-%%%   再用 store 里的完整历史替换 messages 发给 LLM。
-%%% - 后置（调 LLM 后）：把 LLM 的 assistant 回复存入 store。
+%%% - 前置（调 LLM 前）：读 context 的 conversation_id，用 store 里的历史 ++ 本轮
+%%%   delta 替换 messages 发给 LLM。
+%%% - 后置（LLM 成功后）：把本轮 delta 与 assistant 回复**一起**存入 store。
+%%%
+%%% 以前是调 LLM 之前就先存 delta：LLM 失败时这一轮用户消息已经入库却没有回复，
+%%% 调用方重试又存一遍，历史里出现重复的用户消息。现在 LLM 失败（Next 抛错）时
+%%% 什么都不写。
 %%%
 %%% 无 conversation_id 时原样透传（退化为单次无状态调用）。
 %%%
@@ -48,15 +52,15 @@ memory_filter(Store) ->
                     %% 无 conversation_id：原样透传，退化为单次无状态调用
                     Next(Req);
                 ConvId ->
-                    %% 前置：存 delta + 用完整历史替换 messages
-                    ok = beamai_chat_memory:mem_add(Store, ConvId, Delta),
-                    Full = beamai_chat_memory:mem_get(Store, ConvId),
-                    #{response := Response} = Resp = Next(Req#{messages => Full}),
-                    %% 后置：存 assistant 回复
-                    case beamai_message:from_response(Response) of
-                        undefined -> ok;
-                        Msg -> ok = beamai_chat_memory:mem_add(Store, ConvId, [Msg])
+                    %% 前置：历史 ++ delta 替换 messages（此时还不写库）
+                    History = beamai_chat_memory:mem_get(Store, ConvId),
+                    #{response := Response} = Resp = Next(Req#{messages => History ++ Delta}),
+                    %% 后置：LLM 成功，delta 与 assistant 回复一起入库
+                    Reply = case beamai_message:from_response(Response) of
+                        undefined -> [];
+                        Msg -> [Msg]
                     end,
+                    ok = beamai_chat_memory:mem_add(Store, ConvId, Delta ++ Reply),
                     Resp
             end
         end

@@ -47,11 +47,14 @@ format(Results) ->
 
 %% @doc Run all available scenarios with default parameters.
 -spec run() -> [result()].
+%%
+%% 每个场景可在定义里给 `iterations' 覆盖缺省 1000（IO 型场景一次就要几十毫秒）。
 run() ->
-    Results = [run_scenario(Scenario, maps:get(Scenario, scenario_map()),
-                            maps:get(run, maps:get(Scenario, scenario_map())),
-                            1000, 10, false)
-               || Scenario <- available()],
+    Results = [begin
+                   Def = maps:get(Scenario, scenario_map()),
+                   run_scenario(Scenario, Def, maps:get(run, Def),
+                                maps:get(iterations, Def, 1000), 10, false)
+               end || Scenario <- available()],
     print_results(Results),
     Results.
 
@@ -68,7 +71,8 @@ run(Scenario) ->
 run(Scenario, Opts) ->
     case maps:find(Scenario, scenario_map()) of
         {ok, #{run := Fun} = Definition} ->
-            Iterations = maps:get(iterations, Opts, 1000),
+            Iterations = maps:get(iterations, Opts,
+                                  maps:get(iterations, Definition, 1000)),
             Warmup = maps:get(warmup, Opts, 10),
             run_scenario(Scenario, Definition, Fun, Iterations, Warmup, true);
         error ->
@@ -110,13 +114,29 @@ tool_manager_scenarios() ->
         {tool_manager_concurrent_16,
          scenario(tool_manager_scenario(beamai_tool_calling_manager:concurrent()))},
         {tool_manager_sequential_16,
-         scenario(tool_manager_scenario(beamai_tool_calling_manager:sequential()))}
+         scenario(tool_manager_scenario(beamai_tool_calling_manager:sequential()))},
+        %% 并发路径（parallel => true）的纯开销：tool_dispatch_* 走的是串行路径
+        {tool_dispatch_parallel_64,
+         scenario(tool_parallel_scenario(64))},
+        %% IO 型工具（每个睡 5ms）：noop 场景只量开销，体现不出并发的收益
+        {tool_manager_io_concurrent_16,
+         (scenario(tool_io_scenario(beamai_tool_calling_manager:concurrent())))#{
+             iterations => 20}},
+        {tool_manager_io_sequential_16,
+         (scenario(tool_io_scenario(beamai_tool_calling_manager:sequential())))#{
+             iterations => 20}}
     ]).
 
 memory_scenarios() ->
     #{memory_history_append_read =>
           #{setup => fun setup_memory/0,
             run => fun run_memory/1,
+            cleanup => fun cleanup_memory/1},
+      %% 预填 1000 条历史：上面那个场景每轮都 clear，历史长度恒为 1，量不到
+      %% 随历史增长的开销。本场景每轮追加 1 条再读全量（1000 轮后约 2000 条）。
+      memory_history_1000 =>
+          #{setup => fun setup_memory_prefilled/0,
+            run => fun run_memory_prefilled/1,
             cleanup => fun cleanup_memory/1}}.
 
 event_scenarios() ->
@@ -129,7 +149,14 @@ http_pool_scenarios() ->
     #{http_pool_acquire_release =>
           #{setup => fun setup_http_pool/0,
             run => fun run_http_pool/1,
-            cleanup => fun cleanup_http_pool/1}}.
+            cleanup => fun cleanup_http_pool/1},
+      %% 同一池里另一个主机正在慢建连（TLS 握手永不完成）时的获取 / 归还。
+      %% 建连若在池进程里同步等待，这里每次都要卡到 connect_timeout。
+      http_pool_acquire_during_slow_connect =>
+          #{setup => fun setup_http_pool_slow_connect/0,
+            run => fun run_http_pool/1,
+            cleanup => fun cleanup_http_pool_slow_connect/1,
+            iterations => 200}}.
 
 provider_scenarios() ->
     #{provider_openai_encode_decode =>
@@ -178,6 +205,30 @@ tool_manager_scenario(Manager) ->
         ok
     end.
 
+tool_parallel_scenario(Count) ->
+    {Manager, ChatClient, Calls, Context} = tool_benchmark_inputs(
+                                              beamai_tool_calling_manager:concurrent(),
+                                              Count),
+    fun() ->
+        _ = beamai_tool_calling_manager:execute_tool_calls(
+              Manager, ChatClient, Calls, #{context => Context, parallel => true}),
+        ok
+    end.
+
+tool_io_scenario(Manager) ->
+    Tool = beamai_tool:new(<<"benchmark_io">>,
+                           fun(_Args) -> timer:sleep(5), {ok, ok} end),
+    ChatClient = beamai_chat_client:add_tool(beamai_chat_client:new(), Tool),
+    Call = #{id => <<"call_io">>, type => function,
+             function => #{name => <<"benchmark_io">>, arguments => <<"{}">>}},
+    Calls = lists:duplicate(16, Call),
+    Context = beamai_context:new(),
+    fun() ->
+        _ = beamai_tool_calling_manager:execute_tool_calls(
+              Manager, ChatClient, Calls, #{context => Context, parallel => true}),
+        ok
+    end.
+
 tool_benchmark_inputs(Manager, Count) ->
     Tool = beamai_tool:new(<<"benchmark_noop">>, fun(_Args) -> {ok, ok} end),
     ChatClient = beamai_chat_client:add_tool(beamai_chat_client:new(), Tool),
@@ -212,6 +263,21 @@ run_memory(#{provider := Provider, conversation_id := ConversationId,
 cleanup_memory(#{store_name := StoreName}) ->
     ok = beamai_chat_memory_ets:stop(StoreName).
 
+setup_memory_prefilled() ->
+    #{provider := Provider, conversation_id := ConversationId} = State = setup_memory(),
+    History = [case I rem 2 of
+                   0 -> beamai_message:user(<<"question ", (integer_to_binary(I))/binary>>);
+                   1 -> beamai_message:assistant(<<"answer ", (integer_to_binary(I))/binary>>)
+               end || I <- lists:seq(1, 1000)],
+    ok = beamai_memory_provider:append(Provider, ConversationId, History),
+    State.
+
+run_memory_prefilled(#{provider := Provider, conversation_id := ConversationId,
+                       messages := Messages}) ->
+    ok = beamai_memory_provider:append(Provider, ConversationId, Messages),
+    _ = beamai_memory_provider:history(Provider, ConversationId),
+    ok.
+
 setup_event_fanout() ->
     Consumers = [fun(_Event) -> ok end || _ <- lists:seq(1, 4)],
     Event = beamai_agent_event:new(
@@ -228,6 +294,9 @@ run_event_fanout({Event, Consumers}) ->
     ok = beamai_agent_event:publish(Event, Consumers).
 
 setup_http_pool() ->
+    setup_http_pool_with(#{}).
+
+setup_http_pool_with(Overrides) ->
     {ok, _} = application:ensure_all_started(gun),
     {ok, ListenSocket} = gen_tcp:listen(
                            0, [binary, {ip, {127, 0, 0, 1}},
@@ -238,13 +307,13 @@ setup_http_pool() ->
     ok = gen_tcp:controlling_process(ListenSocket, Listener),
     Listener ! {socket, ListenSocket},
     PoolName = benchmark_name(http_pool_benchmark),
-    PoolConfig = #{
+    PoolConfig = maps:merge(#{
         max_connections_per_host => 1,
         connect_timeout => 1000,
         idle_timeout => 60000,
         protocols => [http],
         tls_insecure => false
-    },
+    }, Overrides),
     case gen_server:start({local, PoolName}, beamai_http_pool,
                           [PoolName, PoolConfig], []) of
         {ok, _PoolPid} ->
@@ -257,6 +326,23 @@ setup_http_pool() ->
             exit(Listener, kill),
             erlang:error({benchmark_http_pool_failed, Reason})
     end.
+
+setup_http_pool_slow_connect() ->
+    #{pool := Pool} = Setup = setup_http_pool_with(#{max_connections_per_host => 1,
+                                                    connect_timeout => 600000,
+                                                    tls_insecure => true}),
+    %% 黑洞主机：TCP 接受连接，但从不回 TLS 握手
+    {ok, Black} = gen_tcp:listen(0, [binary, {ip, {127, 0, 0, 1}}, {active, false}]),
+    {ok, BlackPort} = inet:port(Black),
+    BlackUrl = iolist_to_binary(["https://127.0.0.1:", integer_to_binary(BlackPort), "/"]),
+    Requester = spawn(fun() -> _ = beamai_http_pool:get_connection(Pool, BlackUrl) end),
+    timer:sleep(50),
+    Setup#{black => Black, requester => Requester}.
+
+cleanup_http_pool_slow_connect(#{black := Black, requester := Requester} = Setup) ->
+    exit(Requester, kill),
+    gen_tcp:close(Black),
+    cleanup_http_pool(Setup).
 
 run_http_pool(#{pool := Pool, url := Url}) ->
     {ok, Connection} = beamai_http_pool:get_connection(Pool, Url),

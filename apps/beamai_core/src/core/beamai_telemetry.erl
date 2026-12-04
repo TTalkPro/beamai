@@ -68,19 +68,29 @@ dispatch(Name, Data, Metadata) ->
 %% 该函数没有返回错误分支：配置无效、handler 返回错误值或 handler crash
 %% 都只记录 warning，调用方继续保持原业务路径。
 -spec dispatch(level(), event_name(), map(), map()) -> ok.
+%%
+%% 快路径：配置只读一次；没有注册 handler 时直接返回，不构建事件 map。
+%% 热点路径（每个工具 3 个事件）上大多数部署根本没有 handler。
 dispatch(Level, Name, Data, Metadata) ->
-    case enabled(Level) of
-        true ->
-            Event = #{
-                name => Name,
-                level => Level,
-                timestamp => os:system_time(nanosecond),
-                data => safe_map(Data),
-                metadata => safe_map(Metadata)
-            },
-            lists:foreach(fun(Entry) -> run_handler(Entry, Event) end, handlers());
-        false ->
-            ok
+    Config = config(),
+    case maps:get(handlers, Config, []) of
+        [] ->
+            ok;
+        Handlers ->
+            case enabled(Config, Level) of
+                true ->
+                    Event = #{
+                        name => Name,
+                        level => Level,
+                        timestamp => os:system_time(nanosecond),
+                        data => safe_map(Data),
+                        metadata => safe_map(Metadata)
+                    },
+                    lists:foreach(fun(Entry) -> run_handler(Entry, Event) end,
+                                  Handlers);
+                false ->
+                    ok
+            end
     end.
 
 %% @doc 注入 handler；重复 ID 覆盖旧 handler
@@ -127,9 +137,8 @@ config() ->
         _ -> #{}
     end.
 
--spec enabled(level()) -> boolean().
-enabled(Level) ->
-    Config = config(),
+-spec enabled(config(), level()) -> boolean().
+enabled(Config, Level) ->
     maps:get(enabled, Config, true)
     andalso level_enabled(maps:get(enabled_levels, Config,
                                    [info, notice, warning, error]), Level).
@@ -137,10 +146,6 @@ enabled(Level) ->
 -spec level_enabled(all | [level()], level()) -> boolean().
 level_enabled(all, _Level) -> true;
 level_enabled(Levels, Level) when is_list(Levels) -> lists:member(Level, Levels).
-
--spec handlers() -> [#{id => handler_id(), handler => handler()}].
-handlers() ->
-    maps:get(handlers, config(), []).
 
 -spec run_handler(#{id => handler_id(), handler => handler()}, event()) -> ok.
 run_handler(#{id := Id, handler := Handler}, Event)

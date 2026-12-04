@@ -9,7 +9,8 @@
 available_scenarios_are_sorted_test() ->
     Scenarios = beamai_benchmark:available(),
     ?assertEqual(lists:sort(Scenarios), Scenarios),
-    ?assertEqual(15, length(Scenarios)),
+    %% 第一轮 15 个 + 第二轮（批次 D）5 个
+    ?assertEqual(20, length(Scenarios)),
     ?assert(lists:member(noop, Scenarios)),
     ?assert(lists:member(filter_chain_16, Scenarios)),
     ?assert(lists:member(tool_dispatch_256, Scenarios)),
@@ -56,6 +57,25 @@ core_scenarios_execute_with_setup_and_cleanup_test() ->
         ?assertEqual(Scenario, maps:get(scenario, Result)),
         ?assertEqual(2, maps:get(iterations, Result))
     end, Scenarios).
+
+%% 批次 D 新增的场景（designs/runtime_hardening_round2.md §6）
+round2_scenarios_execute_test_() ->
+    {timeout, 30, fun() ->
+        lists:foreach(fun(Scenario) ->
+            Result = beamai_benchmark:run(Scenario, #{iterations => 2, warmup => 1}),
+            ?assertEqual(Scenario, maps:get(scenario, Result))
+        end, [tool_dispatch_parallel_64, tool_manager_io_concurrent_16,
+              tool_manager_io_sequential_16, memory_history_1000,
+              http_pool_acquire_during_slow_connect])
+    end}.
+
+%% 慢建连期间其他主机的获取不被拖住（以前每次都要卡到 connect_timeout）
+slow_connect_does_not_block_acquire_test_() ->
+    {timeout, 30, fun() ->
+        #{stats := #{max_us := Max}} = beamai_benchmark:run(
+            http_pool_acquire_during_slow_connect, #{iterations => 20, warmup => 1}),
+        ?assert(Max < 500000)
+    end}.
 
 http_pool_scenario_reuses_local_connection_test() ->
     Result = beamai_benchmark:run(
