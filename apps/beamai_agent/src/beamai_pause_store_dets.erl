@@ -43,7 +43,7 @@
 -export([conversations/1, prune/2]).
 
 %% beamai_pause_store 回调
--export([pause_save/3, pause_load/2, pause_clear/2]).
+-export([pause_save/3, pause_load/2, pause_clear/2, pause_take/2, pause_exists/2]).
 
 %% gen_server 回调
 -export([init/1, handle_call/3, handle_cast/2, terminate/2]).
@@ -103,6 +103,16 @@ pause_load(Name, ConvId) ->
 pause_clear(Name, ConvId) ->
     gen_server:call(Name, {pause_clear, ConvId}).
 
+%% @doc 原子取出并删除：lookup + delete + sync 在 server 内串行执行
+-spec pause_take(atom(), binary()) -> {ok, beamai_pause_store:snapshot()} | none.
+pause_take(Name, ConvId) ->
+    gen_server:call(Name, {pause_take, ConvId}).
+
+%% @doc 是否有快照（dets:member，不读出快照）
+-spec pause_exists(atom(), binary()) -> boolean().
+pause_exists(Name, ConvId) ->
+    gen_server:call(Name, {pause_exists, ConvId}).
+
 %%====================================================================
 %% gen_server 回调
 %%====================================================================
@@ -134,6 +144,18 @@ handle_call({pause_clear, ConvId}, _From, #state{table = T} = State) ->
     ok = dets:delete(T, ConvId),
     ok = dets:sync(T),
     {reply, ok, State};
+handle_call({pause_take, ConvId}, _From, #state{table = T} = State) ->
+    Reply = case dets:lookup(T, ConvId) of
+        [{ConvId, Snapshot}] ->
+            ok = dets:delete(T, ConvId),
+            ok = dets:sync(T),
+            {ok, Snapshot};
+        _ ->
+            none
+    end,
+    {reply, Reply, State};
+handle_call({pause_exists, ConvId}, _From, #state{table = T} = State) ->
+    {reply, dets:member(T, ConvId) =:= true, State};
 handle_call(conversations, _From, #state{table = T} = State) ->
     {reply, lists:sort(dets:foldl(fun({ConvId, _}, Acc) -> [ConvId | Acc] end, [], T)),
      State};

@@ -138,13 +138,17 @@ run(State, UserMessage, Opts) ->
     %% 生成本轮 run_id；若上一个中断被放弃（未 resume 直接开新 chat），先 heal
     %% 历史尾部悬空的 assistant(tool_calls)——补「已取消」结果 + 清中断态/暂停快照，
     %% 避免 provider 拒绝残缺历史。
+    %%
+    %% 事件计数器每个 run 新建：以前挂在 agent 状态上、run 开头清零，宿主拿同一个
+    %% State 值并发 run 时多个 run 共用一个计数器，互相清零，同一 run_id 内序号
+    %% 乱掉。resume 不新建——同一 run_id 的续跑接着编号（见 designs/agent_event_model.md）。
     RunId = beamai_id:gen_id(<<"run">>),
-    State0 = heal_dangling(State#{run_id => RunId}),
+    State0 = heal_dangling(State#{run_id => RunId,
+                                  event_counter => atomics:new(1, [{signed, false}])}),
 
     RequestId = beamai_id:gen_id(<<"req">>),
     Meta = (beamai_agent_callbacks:build_metadata(State0))#{request_id => RequestId},
     Emitter = event_emitter(State0, Meta),
-    reset_event_sequence(State0),
     StartedAt = erlang:monotonic_time(millisecond),
     dispatch_agent(info, [beamai, agent, run, started],
                    #{stream => maps:is_key(stream_token_handler, Opts)}, Meta),
@@ -224,9 +228,7 @@ dispatch_turn_result(State0, TurnResult, Callbacks, Meta, StartedAt, Emitter) ->
             dispatch_agent_finished(ok, #{}, Meta, StartedAt, Emitter),
             Result;
         {interrupt, Type, Context} ->
-            UserMsg = #{role => user, content => <<"[turn]">>},
-            InterruptResult = handle_new_interrupt(
-                                State0, Type, Context, UserMsg, Callbacks, Meta),
+            {IntState, Agent1, Info} = prepare_interrupt(State0, Type, Context),
             emit_event(Emitter, interrupt_event_type(Type),
                        #{interrupt_type => Type,
                          phase => maps:get(phase, Context, approval)}, #{}),
@@ -234,7 +236,12 @@ dispatch_turn_result(State0, TurnResult, Callbacks, Meta, StartedAt, Emitter) ->
                            #{interrupt_type => Type}, Meta),
             dispatch_agent_finished(interrupted, #{interrupt_type => Type},
                                     Meta, StartedAt, Emitter),
-            InterruptResult;
+            %% 本 run 的事件发完再落库：快照里的事件序号是最终值，跨进程续跑接着
+            %% 编号不重复。on_interrupt 仍在落库之后——宿主在回调里通知人审批，
+            %% 人点批准时快照一定已经在库里。
+            beamai_agent_pause:save(Agent1),
+            beamai_agent_callbacks:invoke(on_interrupt, [IntState, Meta], Callbacks),
+            {interrupt, Info, Agent1};
         {error, Reason} ->
             beamai_agent_callbacks:invoke(on_turn_error, [Reason, Meta], Callbacks),
             emit_event(Emitter, error_occurred,
@@ -474,47 +481,88 @@ resume(Agent, Decision, Payload) ->
     {ok, run_result(), beamai_agent_state:agent_state()} |
     {interrupt, interrupt_info(), beamai_agent_state:agent_state()} |
     {error, term()}.
-resume(#{interrupt_state := undefined} = Agent, Decision, Payload, Opts) ->
-    %% 本进程无中断态：透明回落 pause_store（跨重启恢复）
-    case beamai_agent_pause:load(Agent) of
-        {ok, Restored} -> resume(Restored, Decision, Payload, Opts);
-        none -> {error, not_interrupted}
-    end;
-resume(#{interrupt_state := IntState} = Agent, Decision, Payload, Opts) ->
-    case beamai_agent_interrupt:validate_resume_input(IntState, Decision) of
-        {error, _} = Err -> Err;
-        ok ->
-            RequestId = beamai_id:gen_id(<<"req">>),
-            Meta = (beamai_agent_callbacks:build_metadata(Agent))#{request_id => RequestId},
-            Emitter = event_emitter(Agent, Meta),
-            StartedAt = erlang:monotonic_time(millisecond),
-            #{callbacks := Callbacks} = Agent,
-            beamai_agent_callbacks:invoke(on_resume, [IntState, Meta], Callbacks),
-            dispatch_agent(info, [beamai, agent, resumed],
-                           #{interrupt_type => maps:get(interrupt_type, IntState)},
-                           Meta),
-            dispatch_agent(info, [beamai, agent, turn, started], #{resume => true}, Meta),
-            emit_event(Emitter, resumed,
-                       #{interrupt_type => maps:get(interrupt_type, IntState),
-                         decision_class => decision_class(Decision)}, #{}),
-            emit_event(Emitter, turn_started, #{resume => true}, #{}),
-            Agent1 = clear_interrupt(Agent),
-            %% resume 同样经 turn 洋葱（guardrail/校验对被打断过的 turn 最终答案也生效），
-            %% 一次性分派交给循环 filter 的 continuation：首次进入=延续暂停 turn
-            %% （消费 interrupt_state），递归重入=全新循环（TurnReq.messages）。
-            InitState = maps:get(saved_state, IntState, #{}),
-            TurnReq = #{messages => [],
-                        context => resume_context(Agent1, InitState),
-                        resume => true},
-            LoopOpts = maps:merge(loop_opts(Agent1, Opts), #{
-                event_emitter => Emitter,
-                continuation => fun() ->
-                    resume_continuation(Agent1, Decision, Payload, IntState)
-                end}),
-            {TurnResult, Agent2} = run_turn_chain(Agent1, TurnReq, LoopOpts),
-            dispatch_turn_result(Agent2, TurnResult, Callbacks, Meta, StartedAt,
-                                 Emitter)
+%%
+%% 配了 pause_store 时，resume 先**认领**暂停（原子取出并删除快照）：同一会话
+%% 并发 resume 两次（连点两下批准），只有一个拿得到，另一个返回
+%% `{error, not_interrupted}`，被批准的工具只执行一次。续跑返回 `{error, _}`
+%% 或抛异常时把快照存回去，HITL 还能再续（与调用方手里那份仍带中断态的 agent
+%% 一致）。注意：若续跑在执行了被批准的工具之后才出错，再次 resume 会再执行
+%% 一次该工具——需要恰好一次语义的工具应自行幂等。
+resume(Agent, Decision, Payload, Opts) ->
+    case resume_candidate(Agent) of
+        none ->
+            {error, not_interrupted};
+        {ok, #{interrupt_state := IntState} = Agent0} ->
+            case beamai_agent_interrupt:validate_resume_input(IntState, Decision) of
+                {error, _} = Err ->
+                    %% 输入不合法：不认领，暂停保持原样
+                    Err;
+                ok ->
+                    case beamai_agent_pause:take(Agent0) of
+                        no_store ->
+                            do_resume(Agent0, IntState, Decision, Payload, Opts);
+                        none ->
+                            %% 快照已被另一次 resume 认领（或已被清掉）
+                            {error, not_interrupted};
+                        {ok, Snapshot} ->
+                            claimed_resume(Agent0, Snapshot, IntState, Decision,
+                                           Payload, Opts)
+                    end
+            end
     end.
+
+%% @private 待恢复的 agent：本进程有中断态用本地的，否则回落 pause_store（跨重启）
+resume_candidate(#{interrupt_state := IntState} = Agent) when IntState =/= undefined ->
+    {ok, Agent};
+resume_candidate(Agent) ->
+    beamai_agent_pause:load(Agent).
+
+%% @private 已认领快照的续跑：出错 / 抛异常时把快照存回
+claimed_resume(Agent, Snapshot, IntState, Decision, Payload, Opts) ->
+    try do_resume(Agent, IntState, Decision, Payload, Opts) of
+        {error, _} = Err ->
+            beamai_agent_pause:restore(Agent, Snapshot),
+            Err;
+        Other ->
+            Other
+    catch Class:Reason:Stack ->
+        beamai_agent_pause:restore(Agent, Snapshot),
+        erlang:raise(Class, Reason, Stack)
+    end.
+
+%% @private resume 主体（中断态已校验、暂停已认领）
+do_resume(Agent, IntState, Decision, Payload, Opts) ->
+    RequestId = beamai_id:gen_id(<<"req">>),
+    Meta = (beamai_agent_callbacks:build_metadata(Agent))#{request_id => RequestId},
+    Emitter = event_emitter(Agent, Meta),
+    StartedAt = erlang:monotonic_time(millisecond),
+    #{callbacks := Callbacks} = Agent,
+    beamai_agent_callbacks:invoke(on_resume, [IntState, Meta], Callbacks),
+    dispatch_agent(info, [beamai, agent, resumed],
+                   #{interrupt_type => maps:get(interrupt_type, IntState)},
+                   Meta),
+    dispatch_agent(info, [beamai, agent, turn, started], #{resume => true}, Meta),
+    emit_event(Emitter, resumed,
+               #{interrupt_type => maps:get(interrupt_type, IntState),
+                 decision_class => decision_class(Decision)}, #{}),
+    emit_event(Emitter, turn_started, #{resume => true}, #{}),
+    %% 暂停快照已在认领时取走（或没配 store），这里只清本地中断态
+    Agent1 = Agent#{interrupt_state => undefined},
+    %% resume 同样经 turn 洋葱（guardrail/校验对被打断过的 turn 最终答案也生效），
+    %% 一次性分派交给循环 filter 的 continuation：首次进入=延续暂停 turn
+    %% （消费 interrupt_state），递归重入=全新循环（TurnReq.messages）。
+    InitState = maps:get(saved_state, IntState, #{}),
+    TurnReq = #{messages => [],
+                context => resume_context(Agent1, InitState),
+                resume => true},
+    LoopOpts = maps:merge(loop_opts(Agent1, Opts), #{
+        event_emitter => Emitter,
+        continuation => fun() ->
+            resume_continuation(Agent1, Decision, Payload, IntState)
+        end}),
+    {TurnResult, Agent2} = run_turn_chain(Agent1, TurnReq, LoopOpts),
+    dispatch_turn_result(Agent2, TurnResult, Callbacks, Meta, StartedAt,
+                         Emitter).
 
 %% @doc 流式恢复中断的 agent（默认选项）
 -spec stream_resume(beamai_agent_state:agent_state(), term()) ->
@@ -668,9 +716,11 @@ heal_dangling(Agent) ->
     end.
 
 %% @private 是否有未决中断（本地态或 pause_store）
+%%
+%% 每次 run 都会走到这里；只问有无，不读出整份快照（DETS 后端会从磁盘读）。
 is_pending_interrupt(#{interrupt_state := IntState}) when IntState =/= undefined -> true;
 is_pending_interrupt(Agent) ->
-    beamai_agent_pause:load(Agent) =/= none.
+    beamai_agent_pause:exists(Agent).
 
 %% @private 对持久历史补齐悬空 tool_calls 的「已取消」结果
 heal_history(Agent) ->
@@ -714,10 +764,7 @@ cancelled_tool_result(Id) ->
 is_interrupted(#{interrupt_state := #{status := interrupted}}) -> true;
 is_interrupted(#{interrupt_state := undefined} = Agent) ->
     %% 本进程无中断态：透明回落 pause_store（跨重启发现未决暂停）
-    case beamai_agent_pause:load(Agent) of
-        {ok, _} -> true;
-        none -> false
-    end;
+    beamai_agent_pause:exists(Agent);
 is_interrupted(_) -> false.
 
 %% @doc 获取中断信息
@@ -854,9 +901,6 @@ event_emitter(State, BaseMeta) ->
     beamai_agent_event:emitter(maps:get(event_consumers, State, []),
                                BaseMeta, maps:get(event_counter, State)).
 
-reset_event_sequence(State) ->
-    atomics:put(maps:get(event_counter, State), 1, 0).
-
 emit_event(Emitter, Type, Data, Extra) when is_function(Emitter, 3) ->
     _ = Emitter(Type, Data, Extra),
     ok.
@@ -896,16 +940,13 @@ dispatch_agent_finished(Status, Extra, Meta, StartedAt, Emitter) ->
 %% 内部函数 - 中断支持
 %%====================================================================
 
-%% @private 处理新的中断
+%% @private 构建新中断的 interrupt_state 与对外的中断信息
 %%
-%% 构建 interrupt_state，触发 on_interrupt callback，
-%% 返回 {interrupt, Info, State}
-handle_new_interrupt(Agent, Type, Context, _UserMsg, Callbacks, Meta) ->
+%% 落库（pause_store）与 on_interrupt 回调由调用方在发完本 run 的事件后做，
+%% 见 dispatch_turn_result/6。
+prepare_interrupt(Agent, Type, Context) ->
     Reason = maps:get(reason, Context, undefined),
     {IntState, Agent1} = beamai_agent_interrupt:handle_interrupt(Type, Reason, Context, Agent),
-    %% 暂停自动落库（配置了 pause_store 时；缺省 no-op）——跨进程 HITL
-    beamai_agent_pause:save(Agent1),
-    beamai_agent_callbacks:invoke(on_interrupt, [IntState, Meta], Callbacks),
     Info = #{
         reason => Reason,
         interrupt_type => Type,
@@ -913,4 +954,4 @@ handle_new_interrupt(Agent, Type, Context, _UserMsg, Callbacks, Meta) ->
         completed_results => maps:get(completed_tool_results, Context, []),
         created_at => maps:get(created_at, IntState)
     },
-    {interrupt, Info, Agent1}.
+    {IntState, Agent1, Info}.

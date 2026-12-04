@@ -19,9 +19,11 @@
 
 %% API
 -export([start_link/1, start_link/2, stop/1, handle/1]).
+%% 运维（behaviour 之外，与 DETS 版一致）
+-export([conversations/1, prune/2]).
 
 %% beamai_pause_store 回调
--export([pause_save/3, pause_load/2, pause_clear/2]).
+-export([pause_save/3, pause_load/2, pause_clear/2, pause_take/2, pause_exists/2]).
 
 %% gen_server 回调
 -export([init/1, handle_call/3, handle_cast/2, terminate/2]).
@@ -65,6 +67,28 @@ pause_load(Name, ConvId) ->
 pause_clear(Name, ConvId) ->
     gen_server:call(Name, {pause_clear, ConvId}).
 
+%% @doc 原子取出并删除（ets:take，在 server 内执行）
+-spec pause_take(atom(), binary()) -> {ok, beamai_pause_store:snapshot()} | none.
+pause_take(Name, ConvId) ->
+    gen_server:call(Name, {pause_take, ConvId}).
+
+-spec pause_exists(atom(), binary()) -> boolean().
+pause_exists(Name, ConvId) ->
+    gen_server:call(Name, {pause_exists, ConvId}).
+
+%% @doc 当前有未决暂停的会话列表（运维查看用）
+-spec conversations(atom()) -> [binary()].
+conversations(Name) ->
+    gen_server:call(Name, conversations).
+
+%% @doc 清理陈旧暂停：paused_at 早于 Now - MaxAgeMs 的一律删除
+%%
+%% 进程活着时 ETS 版同样会积累被放弃的暂停（人再也没回来）；长跑节点上需要
+%% 定期清理。没有 paused_at 的快照当作陈旧（与 DETS 版一致）。
+-spec prune(atom(), non_neg_integer()) -> {ok, non_neg_integer()}.
+prune(Name, MaxAgeMs) ->
+    gen_server:call(Name, {prune, MaxAgeMs}).
+
 %%====================================================================
 %% gen_server 回调
 %%====================================================================
@@ -85,6 +109,21 @@ handle_call({pause_load, ConvId}, _From, #state{table = T} = State) ->
 handle_call({pause_clear, ConvId}, _From, #state{table = T} = State) ->
     ets:delete(T, ConvId),
     {reply, ok, State};
+handle_call({pause_take, ConvId}, _From, #state{table = T} = State) ->
+    Reply = case ets:take(T, ConvId) of
+        [{ConvId, Snapshot}] -> {ok, Snapshot};
+        [] -> none
+    end,
+    {reply, Reply, State};
+handle_call({pause_exists, ConvId}, _From, #state{table = T} = State) ->
+    {reply, ets:member(T, ConvId), State};
+handle_call(conversations, _From, #state{table = T} = State) ->
+    {reply, lists:sort([C || {C, _} <- ets:tab2list(T)]), State};
+handle_call({prune, MaxAgeMs}, _From, #state{table = T} = State) ->
+    Cutoff = erlang:system_time(millisecond) - MaxAgeMs,
+    Stale = [C || {C, Snap} <- ets:tab2list(T), stale(Snap, Cutoff)],
+    lists:foreach(fun(C) -> ets:delete(T, C) end, Stale),
+    {reply, {ok, length(Stale)}, State};
 handle_call(_Req, _From, State) ->
     {reply, {error, unknown_request}, State}.
 
@@ -93,3 +132,6 @@ handle_cast(_Msg, State) ->
 
 terminate(_Reason, _State) ->
     ok.
+
+stale(#{paused_at := At}, Cutoff) when is_integer(At) -> At < Cutoff;
+stale(_Snapshot, _Cutoff) -> true.

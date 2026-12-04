@@ -11,7 +11,10 @@
 %%%  - **异步管理**(长跑/监控/监督，LLM 跨轮自管)：
 %%%      management_tools/1 —— spawn/list/result/kill/restart 一组工具
 %%%
-%%% 同步入口在 await 超时后会 kill+drop(有界);异步管理入口把生命周期交给 LLM/调用方。
+%%% 同步入口在 await 超时后会 kill+drop(有界)，并把子 agent 绑在调用进程上
+%%% (`link_to`)：调用它的 handler 被 kill（工具超时、宿主杀掉 agent）时子 agent
+%%% 一起结束。异步管理入口把生命周期交给 LLM/调用方，但完成后的条目按
+%%% `result_ttl`（缺省 1 小时）自动回收；result/kill/restart 只认本会话的子 agent。
 %%% 子 agent 默认隔离：`memory => false` + fresh conversation_id(subagent 配置可覆盖)。
 %%%
 %%% @end
@@ -27,11 +30,14 @@
     subagent := fun((map(), beamai_context:t()) -> map()),
     seed => fun((map(), beamai_context:t()) -> binary()),
     result => fun((map()) -> binary()),
-    timeout => timeout()
+    timeout => timeout(),
+    %% management_tools：完成的子 agent 条目多久后自动回收（缺省 1 小时）
+    result_ttl => infinity | pos_integer()
 }.
 -export_type([config/0]).
 
 -define(DEFAULT_TIMEOUT, 60000).
+-define(DEFAULT_RESULT_TTL, 3600000).
 
 %%====================================================================
 %% 同步委派工具
@@ -98,7 +104,8 @@ run_many(Jobs, Timeout, ResultFn) ->
     _ = beamai_subagent_manager:ensure_started(),
     Ids = [begin
                {ok, Id} = beamai_subagent_manager:spawn(
-                   #{subagent => C, prompt => P, result => ResultFn}),
+                   #{subagent => C, prompt => P, result => ResultFn,
+                     link_to => self()}),
                Id
            end || {C, P} <- Jobs],
     End = deadline(Timeout),
@@ -114,6 +121,7 @@ management_tools(Config) ->
     SubagentFn = maps:get(subagent, Config),
     SeedFn = maps:get(seed, Config, fun(_A, _C) -> <<>> end),
     ResultFn = maps:get(result, Config, fun(#{content := C}) when is_binary(C) -> C; (_) -> <<>> end),
+    Ttl = maps:get(result_ttl, Config, ?DEFAULT_RESULT_TTL),
     [
      %% 异步起一个子 agent，立即返回 id
      #{name => <<"spawn_subagent">>,
@@ -126,7 +134,8 @@ management_tools(Config) ->
            SubConfig = ensure_isolated(SubagentFn(Args, Ctx)),
            Prompt = compose([SeedFn(Args, Ctx), arg(Args, <<"context">>)], arg(Args, <<"task">>)),
            {ok, Id} = beamai_subagent_manager:spawn(
-               #{subagent => SubConfig, prompt => Prompt, result => ResultFn, owner => owner(Ctx)}),
+               #{subagent => SubConfig, prompt => Prompt, result => ResultFn,
+                 owner => owner(Ctx), ttl => Ttl}),
            {ok, json(#{id => Id, status => running})}
        end},
      %% 列出本会话的子 agent
@@ -140,26 +149,28 @@ management_tools(Config) ->
      #{name => <<"subagent_result">>,
        description => <<"Fetch a sub-agent's result by id (running => not_ready).">>,
        parameters => #{id => #{type => string, required => true}},
-       handler => fun(Args, _Ctx) ->
+       handler => fun(Args, Ctx) ->
            Id = arg(Args, <<"id">>),
-           {ok, json(result_view(Id, beamai_subagent_manager:result(Id)))}
+           {ok, json(result_view(Id, beamai_subagent_manager:result(Id, owner(Ctx))))}
        end},
      %% kill 某子 agent
      #{name => <<"kill_subagent">>,
        description => <<"Kill a running sub-agent by id.">>,
        parameters => #{id => #{type => string, required => true}},
-       handler => fun(Args, _Ctx) ->
+       handler => fun(Args, Ctx) ->
            Id = arg(Args, <<"id">>),
-           _ = beamai_subagent_manager:kill(Id),
-           {ok, json(#{id => Id, killed => true})}
+           case beamai_subagent_manager:kill(Id, owner(Ctx)) of
+               ok -> {ok, json(#{id => Id, killed => true})};
+               {error, not_found} -> {ok, json(#{id => Id, error => <<"not_found">>})}
+           end
        end},
      %% 重启某子 agent
      #{name => <<"restart_subagent">>,
        description => <<"Restart a sub-agent by id (re-runs its task).">>,
        parameters => #{id => #{type => string, required => true}},
-       handler => fun(Args, _Ctx) ->
+       handler => fun(Args, Ctx) ->
            Id = arg(Args, <<"id">>),
-           case beamai_subagent_manager:restart(Id) of
+           case beamai_subagent_manager:restart(Id, owner(Ctx)) of
                {ok, Id} -> {ok, json(#{id => Id, status => running})};
                {error, Reason} -> {error, Reason}
            end
@@ -180,7 +191,8 @@ unpack(Config) ->
 sync_run(SubConfig, Prompt, ResultFn, Timeout, Owner) ->
     _ = beamai_subagent_manager:ensure_started(),
     {ok, Id} = beamai_subagent_manager:spawn(
-        #{subagent => SubConfig, prompt => Prompt, result => ResultFn, owner => Owner}),
+        #{subagent => SubConfig, prompt => Prompt, result => ResultFn, owner => Owner,
+          link_to => self()}),
     Outcome = case beamai_subagent_manager:await(Id, Timeout) of
         {error, timeout} ->
             _ = beamai_subagent_manager:kill(Id),

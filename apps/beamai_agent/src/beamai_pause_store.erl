@@ -15,7 +15,7 @@
 -module(beamai_pause_store).
 
 %% 调度 API
--export([pause_save/3, pause_load/2, pause_clear/2]).
+-export([pause_save/3, pause_load/2, pause_clear/2, pause_take/2, pause_exists/2]).
 
 -export_type([handle/0, snapshot/0]).
 
@@ -35,6 +35,21 @@
 %% @doc 清除某会话的暂停快照
 -callback pause_clear(Ref :: term(), ConvId :: binary()) -> ok.
 
+%% @doc 原子地取出并删除某会话的暂停快照（无则 none）
+%%
+%% resume 用它"认领"暂停：同一会话并发 resume 两次（网页上连点两下批准）时只有
+%% 一个拿得到快照，被批准的工具只执行一次。可选回调：未实现时退化为
+%% load + clear，**不原子**，并发 resume 仍可能双执行。
+-callback pause_take(Ref :: term(), ConvId :: binary()) -> {ok, snapshot()} | none.
+
+%% @doc 某会话是否有暂停快照（不读出快照本身）
+%%
+%% 每次 run 都要判断"上一个中断是否被放弃"，持久后端读整份快照只为判断有无
+%% 很浪费。可选回调：未实现时退化为 load =/= none。
+-callback pause_exists(Ref :: term(), ConvId :: binary()) -> boolean().
+
+-optional_callbacks([pause_take/2, pause_exists/2]).
+
 %%====================================================================
 %% 调度 API
 %%====================================================================
@@ -50,3 +65,27 @@ pause_load({Module, Ref}, ConvId) ->
 -spec pause_clear(handle(), binary()) -> ok.
 pause_clear({Module, Ref}, ConvId) ->
     Module:pause_clear(Ref, ConvId).
+
+-spec pause_take(handle(), binary()) -> {ok, snapshot()} | none.
+pause_take({Module, Ref}, ConvId) ->
+    case implements(Module, pause_take, 2) of
+        true ->
+            Module:pause_take(Ref, ConvId);
+        false ->
+            case Module:pause_load(Ref, ConvId) of
+                {ok, _} = Found -> ok = Module:pause_clear(Ref, ConvId), Found;
+                none -> none
+            end
+    end.
+
+-spec pause_exists(handle(), binary()) -> boolean().
+pause_exists({Module, Ref}, ConvId) ->
+    case implements(Module, pause_exists, 2) of
+        true -> Module:pause_exists(Ref, ConvId);
+        false -> Module:pause_load(Ref, ConvId) =/= none
+    end.
+
+%% @private 可选回调探测（先确保模块已加载，否则 function_exported 恒 false）
+implements(Module, Fun, Arity) ->
+    _ = code:ensure_loaded(Module),
+    erlang:function_exported(Module, Fun, Arity).
