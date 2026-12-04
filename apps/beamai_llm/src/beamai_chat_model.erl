@@ -150,18 +150,33 @@ stream_chat(Config, Messages, Callback) ->
     stream_chat(Config, Messages, Callback, #{}).
 
 %% @doc Send streaming chat request with options
+%%
+%% 重试：与 chat/3 相同的 max_retries / retry_delay / on_retry，但**只在第一个
+%% 流式事件交给回调之前**重试（连接失败、429、5xx、首包前超时等）。一旦有事件
+%% 投递出去，重跑会让调用方收到重复的 token，此后的错误直接返回。
 -spec stream_chat(config(), [map()], fun((term()) -> ok), map()) ->
     {ok, map()} | {error, term()}.
 stream_chat(Config, Messages, Callback, Opts) ->
     Module = provider_module(maps:get(provider, Config)),
     Request = build_request(Messages, Opts#{stream => true}),
     RequestId = beamai_id:gen_id(<<"req">>),
-    Meta = (request_metadata(Config, Request))#{request_id => RequestId},
+    BaseMeta = request_metadata(Config, Request),
+    Meta = BaseMeta#{request_id => RequestId},
     StartedAt = erlang:monotonic_time(millisecond),
     beamai_telemetry:dispatch([beamai, llm, stream, started],
                               request_data(Request), Meta),
-    WrappedCallback = wrap_stream_callback(Callback, Opts),
-    case Module:stream_chat(Config, Request, WrappedCallback) of
+    %% atomics 而不是进程字典：provider 可能在别的进程里调回调
+    Emitted = atomics:new(1, []),
+    Inner = wrap_stream_callback(Callback, Opts),
+    WrappedCallback = fun(Event) ->
+        atomics:put(Emitted, 1, 1),
+        Inner(Event)
+    end,
+    RetryOpts = (retry_opts_with_telemetry(Config, Opts, RequestId, BaseMeta))#{
+        can_retry => fun() -> atomics:get(Emitted, 1) =:= 0 end},
+    case beamai_llm_retry:run(
+           fun() -> Module:stream_chat(Config, Request, WrappedCallback) end,
+           RetryOpts) of
         {ok, Response} = Result ->
             dispatch_llm_finished(StartedAt, ok, response_data(Response), Meta,
                                   [beamai, llm, stream, finished]),

@@ -5,7 +5,9 @@
 %%%
 %%% == SSE 格式 ==
 %%%
-%%% SSE 事件由双换行符（\n\n）分隔。
+%%% SSE 事件由空行分隔。按规范行尾可以是 \n、\r\n 或 \r，这里统一归一成
+%%% \n 再切分（\r\n 跨数据块时，残留的 \r 留在 Remaining 里，下一块拼上后
+%%% 一起归一）。字段名后的冒号之后**只去掉一个**前导空格。
 %%% 每个事件可包含以下字段：
 %%% - event: 事件类型（可选，默认 "message"）
 %%% - data: 事件数据
@@ -18,6 +20,7 @@
 
 -export([
     parse/1,
+    parse/2,
     encode_event/2,
     encode_event/3
 ]).
@@ -35,7 +38,22 @@
 %% @returns {Remaining, Events} 其中 Events 是 map 列表
 -spec parse(binary()) -> {binary(), [map()]}.
 parse(Data) ->
-    parse_events(Data, []).
+    parse_events(normalize_newlines(Data), []).
+
+%% @doc 解析 SSE 数据流，限制未完成部分的大小
+%%
+%% 对端一直不发事件分隔符时，Remaining 会无限增长。`max_buffer'（字节）
+%% 超出时返回 `{error, {buffer_overflow, Size}}'，由调用方决定断开。
+-spec parse(binary(), #{max_buffer => pos_integer()}) ->
+    {binary(), [map()]} | {error, {buffer_overflow, non_neg_integer()}}.
+parse(Data, Opts) ->
+    {Remaining, Events} = parse(Data),
+    case maps:get(max_buffer, Opts, infinity) of
+        Max when is_integer(Max), byte_size(Remaining) > Max ->
+            {error, {buffer_overflow, byte_size(Remaining)}};
+        _ ->
+            {Remaining, Events}
+    end.
 
 %% @doc 编码 SSE 事件（无 ID）
 %%
@@ -56,6 +74,19 @@ encode_event(EventType, Data, Id) ->
 %%====================================================================
 %% 内部函数
 %%====================================================================
+
+%% @private 行尾归一：\r\n → \n，单独的 \r → \n
+%%
+%% 末尾单独的 \r 可能是被切开的 \r\n 的前半，原样保留到下一块。
+normalize_newlines(Data) ->
+    D1 = binary:replace(Data, <<"\r\n">>, <<"\n">>, [global]),
+    case byte_size(D1) > 0 andalso binary:last(D1) =:= $\r of
+        true ->
+            Body = binary:part(D1, 0, byte_size(D1) - 1),
+            <<(binary:replace(Body, <<"\r">>, <<"\n">>, [global]))/binary, $\r>>;
+        false ->
+            binary:replace(D1, <<"\r">>, <<"\n">>, [global])
+    end.
 
 %% @private 解析事件流
 -spec parse_events(binary(), [map()]) -> {binary(), [map()]}.
@@ -97,7 +128,7 @@ parse_event_lines([Line | Rest], Acc) ->
 parse_event_line(<<"event: ", Value/binary>>, Acc) ->
     Acc#{event => Value};
 parse_event_line(<<"event:", Value/binary>>, Acc) ->
-    Acc#{event => string:trim(Value)};
+    Acc#{event => Value};
 parse_event_line(<<"data: ", Value/binary>>, Acc) ->
     %% data 可以多行，用换行拼接
     case maps:get(data, Acc, undefined) of
@@ -105,15 +136,15 @@ parse_event_line(<<"data: ", Value/binary>>, Acc) ->
         Existing -> Acc#{data => <<Existing/binary, "\n", Value/binary>>}
     end;
 parse_event_line(<<"data:", Value/binary>>, Acc) ->
-    TrimmedValue = string:trim(Value),
+    %% 冒号后没有空格：值原样保留（规范只去掉一个前导空格，见上一子句）
     case maps:get(data, Acc, undefined) of
-        undefined -> Acc#{data => TrimmedValue};
-        Existing -> Acc#{data => <<Existing/binary, "\n", TrimmedValue/binary>>}
+        undefined -> Acc#{data => Value};
+        Existing -> Acc#{data => <<Existing/binary, "\n", Value/binary>>}
     end;
 parse_event_line(<<"id: ", Value/binary>>, Acc) ->
     Acc#{id => Value};
 parse_event_line(<<"id:", Value/binary>>, Acc) ->
-    Acc#{id => string:trim(Value)};
+    Acc#{id => Value};
 parse_event_line(<<"retry: ", Value/binary>>, Acc) ->
     case catch binary_to_integer(Value) of
         N when is_integer(N) -> Acc#{retry => N};

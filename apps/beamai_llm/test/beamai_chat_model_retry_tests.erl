@@ -78,12 +78,28 @@ drain_retries(Acc) ->
     end.
 
 %%====================================================================
-%% 流式不重试（token 已投递，重跑会重复投递）
+%% 流式重试：只在首个事件之前（之后重跑会重复投递 token）
 %%====================================================================
 
-stream_does_not_retry_test() ->
-    {C, Attempts} = config(99),
-    ?assertMatch({error, _}, beamai_chat_model:stream_chat(C, ?MSGS, fun(_) -> ok end)),
+%% 首包前的瞬态错误（503）照常重试到成功
+stream_retries_before_first_event_test() ->
+    {C, Attempts} = config(2),
+    ?assertMatch({ok, #{content := <<"ok">>}},
+                 beamai_chat_model:stream_chat(C, ?MSGS, fun(_) -> ok end)),
+    ?assertEqual(3, Attempts()).
+
+%% 已经投递过事件：错误可重试也不再重试
+stream_does_not_retry_after_first_event_test() ->
+    {C, Attempts} = config(0, #{emit_then_fail => [#{<<"delta">> => #{<<"text">> => <<"hi">>}}]}),
+    ?assertMatch({error, {http_error, 503, _}},
+                 beamai_chat_model:stream_chat(C, ?MSGS, fun(_) -> ok end)),
+    ?assertEqual(1, Attempts()).
+
+%% 语义错误（400）首包前也不重试
+stream_no_retry_on_semantic_error_test() ->
+    {C, Attempts} = config(99, #{error => {http_error, 400, <<"bad">>}}),
+    ?assertMatch({error, {http_error, 400, _}},
+                 beamai_chat_model:stream_chat(C, ?MSGS, fun(_) -> ok end)),
     ?assertEqual(1, Attempts()).
 
 %%====================================================================

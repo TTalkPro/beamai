@@ -104,6 +104,11 @@ classify({http_error, Code, Body, _Meta}, Provider) when is_integer(Code), Code 
 %% 网络 / 超时
 classify({request_failed, timeout}, Provider) ->
     mk(timeout, undefined, <<"Request timeout">>, Provider, true, undefined, {request_failed, timeout});
+%% 流式总时限（stream_timeout）到点。流式重试只发生在首个事件之前（见
+%% beamai_chat_model:stream_chat/4），所以这里可以标为可重试。
+classify({request_failed, stream_timeout}, Provider) ->
+    mk(timeout, undefined, <<"Stream timeout">>, Provider, true, undefined,
+       {request_failed, stream_timeout});
 classify({request_failed, {closed, _} = R}, Provider) ->
     mk(network, undefined, <<"Connection closed">>, Provider, true, undefined, {request_failed, R});
 %% 连接建立失败（gun:await_up 超时 / 连接被拒 / 对端瞬时不可达）——瞬态，重试。

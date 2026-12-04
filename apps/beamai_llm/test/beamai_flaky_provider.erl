@@ -25,13 +25,20 @@ chat(Config, _Request) ->
     end.
 
 %% 带 events 时回放这些流式事件（用于验证 token 投递），否则按 fail_n 行为失败
+%% 带 emit_then_fail 时先投递这些事件再失败（验证「首包后不重试」）
+stream_chat(#{emit_then_fail := Events} = Config, _Request, Callback) ->
+    _ = bump(Config),
+    lists:foreach(fun(E) -> Callback(E) end, Events),
+    {error, error_of(Config)};
 stream_chat(#{events := Events} = Config, _Request, Callback) ->
     _ = bump(Config),
     lists:foreach(fun(E) -> Callback(E) end, Events),
     {ok, #{content => <<"done">>, finish_reason => <<"stop">>}};
 stream_chat(Config, _Request, _Callback) ->
-    _ = bump(Config),
-    {error, error_of(Config)}.
+    case bump(Config) < maps:get(fail_n, Config, 0) of
+        true -> {error, error_of(Config)};
+        false -> {ok, #{content => <<"ok">>, finish_reason => <<"stop">>}}
+    end.
 
 %% @private 记一次真实请求，返回本次之前已发生的次数
 bump(#{attempts := Ctr}) ->

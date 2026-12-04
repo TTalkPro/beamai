@@ -12,7 +12,8 @@
 -behaviour(beamai_http_behaviour).
 
 -export([request/5, request_meta/5, stream_request/6, ensure_started/0]).
--export([set_response/2, set_stream/2, set_error/3, install/0, uninstall/1]).
+-export([set_response/2, set_stream/2, set_stream_error/1, set_error/3,
+         install/0, uninstall/1]).
 -export([last_opts/0]).
 
 %% 用 application env 跨进程传递响应（beamai_http 同进程调用，进程字典亦可，
@@ -30,8 +31,14 @@ set_error(Status, Body, Headers) ->
 %% Headers 为响应头列表（forward_headers 开启时会回传给 Handler）。
 set_stream(SseChunks, Headers) ->
     application:set_env(beamai_core, fake_backend_error, undefined),
+    application:set_env(beamai_core, fake_backend_stream_error, undefined),
     application:set_env(beamai_core, fake_backend_stream, SseChunks),
     application:set_env(beamai_core, fake_backend_headers, Headers).
+
+%% 配置流式请求直接返回 {error, Reason}（模拟后端层的错误：读完正文的
+%% {http_error, Status, Body, Headers}、timeout、stream_timeout…）
+set_stream_error(Reason) ->
+    application:set_env(beamai_core, fake_backend_stream_error, Reason).
 
 %% 安装本后端，返回原后端供恢复
 install() ->
@@ -66,6 +73,12 @@ request_meta(_Method, _Url, _Headers, _Body, Opts) ->
 %% 返回最终累加状态（与真实后端的 {ok, State} 一致）。
 stream_request(_Method, _Url, _Headers, _Body, Opts, Handler) ->
     record_opts(Opts),
+    case application:get_env(beamai_core, fake_backend_stream_error, undefined) of
+        undefined -> fake_stream(Opts, Handler);
+        Reason -> {error, Reason}
+    end.
+
+fake_stream(Opts, Handler) ->
     InitAcc = maps:get(init_acc, Opts, <<>>),
     Acc0 = case maps:get(forward_headers, Opts, false) of
         true -> apply_handler(Handler, {http_headers, headers()}, InitAcc);

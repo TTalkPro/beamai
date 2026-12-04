@@ -35,9 +35,13 @@
 %%====================================================================
 
 -type request_opts() :: #{
+    %% 同步：整个请求的超时；流式：两条消息之间的空闲超时
     timeout => pos_integer(),
     connect_timeout => pos_integer(),
+    %% 流式：整条流的总时限（缺省不限）。到点返回 {request_failed, stream_timeout}
     stream_timeout => pos_integer(),
+    %% 流式：SSE 未完成行的缓冲上限（字节，缺省 ?DEFAULT_MAX_SSE_BUFFER）
+    max_sse_buffer => pos_integer(),
     finalizer => stream_finalizer(),
     on_headers => header_handler(),
     %% 显式指定连接池，覆盖按请求形态的默认路由（Gun 后端：
@@ -54,6 +58,10 @@
 -type event_accumulator() :: fun((map(), map()) -> map()).
 -type stream_callback() :: fun((map()) -> any()).
 -type stream_finalizer() :: fun((map()) -> {ok, map()} | {error, term()}).
+
+%% SSE 未完成行的缓冲上限。单行可能很大（Responses 的 response.completed 带完整
+%% 输出），给足余量；只防对端一直不发换行把内存吃光。
+-define(DEFAULT_MAX_SSE_BUFFER, 16 * 1024 * 1024).
 
 -export_type([request_opts/0, response_parser/0, event_accumulator/0,
               stream_callback/0, stream_finalizer/0, header_handler/0]).
@@ -220,21 +228,50 @@ stream_request(Url, Headers, Body, Opts, Callback, Accumulator) ->
 do_stream_request(Url, Headers, Body, Opts, Callback, Accumulator, Finalizer) ->
     OnHeaders = maps:get(on_headers, Opts, undefined),
     StreamBody = Body#{<<"stream">> => true},
-    HttpOpts = maybe_inject_pool(stream, Opts, #{
+    HttpOpts0 = maybe_inject_pool(stream, Opts, #{
         timeout => maps:get(timeout, Opts, ?DEFAULT_TIMEOUT),
         connect_timeout => maps:get(connect_timeout, Opts, ?DEFAULT_CONNECT_TIMEOUT),
         headers => Headers,
         %% 设置了 on_headers 时，请求后端把首个响应头以 {http_headers, _} 回传
         forward_headers => is_function(OnHeaders, 1),
-        init_acc => #{buffer => <<>>, acc => init_stream_acc(), callback => Callback, accumulator => Accumulator}
+        init_acc => #{buffer => <<>>, acc => init_stream_acc(), callback => Callback,
+                      accumulator => Accumulator,
+                      max_buffer => maps:get(max_sse_buffer, Opts, ?DEFAULT_MAX_SSE_BUFFER)}
     }),
+    HttpOpts = case maps:find(stream_timeout, Opts) of
+        {ok, ST} -> HttpOpts0#{stream_timeout => ST};
+        error -> HttpOpts0
+    end,
     %% 使用 beamai_http 的流式请求，传入 SSE 处理器
     case beamai_http:stream_request(post, Url, [], StreamBody, HttpOpts, fun sse_chunk_handler/2) of
+        {ok, #{error := Reason}} ->
+            {error, Reason};
         {ok, State} when is_map(State) ->
             finalize_stream_response(Finalizer, State, OnHeaders);
         {error, Reason} ->
-            {error, Reason}
+            {error, stream_error(Reason)}
     end.
+
+%% @private 流式请求错误归一成与同步路径相同的形状
+%%
+%% 后端返回 {http_error, Status, Body, Headers}（gun 适配器读完了错误正文），
+%% 这里和 request_with_headers/6 一样提取 Retry-After；其余（timeout、
+%% stream_timeout、connection_failed、gun_error…）包成 {request_failed, _}，
+%% 交给 beamai_llm_error 按同步路径的规则分类。
+stream_error({http_error, Code, RespBody, RespHeaders}) when is_list(RespHeaders) ->
+    case beamai_llm_provider_common:retry_after_ms(RespHeaders) of
+        undefined -> {http_error, Code, RespBody};
+        Ms -> {http_error, Code, RespBody, #{retry_after_ms => Ms}}
+    end;
+stream_error({http_error, Code, RespBody}) ->
+    {http_error, Code, RespBody};
+stream_error({http_error, Code}) ->
+    %% 不读正文的后端
+    {http_error, Code, <<>>};
+stream_error({request_failed, _} = Reason) ->
+    Reason;
+stream_error(Reason) ->
+    {request_failed, Reason}.
 
 %% @private 完成流式响应，并按需把响应头元信息注入 metadata
 finalize_stream_response(Finalizer, State, OnHeaders) ->
@@ -259,16 +296,32 @@ sse_chunk_handler({http_headers, RespHeaders}, State) ->
     %% 后端在 forward_headers 开启时回传首个响应头，暂存供 finalize 阶段提取
     {continue, State#{resp_headers => RespHeaders}};
 sse_chunk_handler(Chunk, #{buffer := Buffer, acc := Acc, callback := Callback, accumulator := Accumulator} = State) ->
-    {NewBuffer, Events} = parse_sse(<<Buffer/binary, Chunk/binary>>),
+    %% 新块里没有换行：不可能凑出完整的行，直接接到缓冲后面，不重新切分整段
+    %% 缓冲。单行很大的事件（Responses 的 response.completed 带完整输出）分成
+    %% 许多块到达时，以前每块都要把累积的整行重新扫一遍，接近 O(L²/chunk)。
+    {NewBuffer, Events} = case binary:match(Chunk, <<"\n">>) of
+        nomatch -> {<<Buffer/binary, Chunk/binary>>, []};
+        _ -> parse_sse(<<Buffer/binary, Chunk/binary>>)
+    end,
     NewAcc = process_events(Events, Acc, Callback, Accumulator),
-    {continue, State#{buffer => NewBuffer, acc => NewAcc}}.
+    case byte_size(NewBuffer) > maps:get(max_buffer, State, ?DEFAULT_MAX_SSE_BUFFER) of
+        true ->
+            %% 对端一直不发换行：停流，返回错误（不再无限缓冲）
+            {done, State#{buffer => <<>>, acc => NewAcc,
+                          error => {invalid_response,
+                                    {sse_buffer_overflow, byte_size(NewBuffer)}}}};
+        false ->
+            {continue, State#{buffer => NewBuffer, acc => NewAcc}}
+    end.
 
 %% @private 处理事件列表
 -spec process_events([map() | done | skip], map(), stream_callback(), event_accumulator()) -> map().
 process_events([], Acc, _Callback, _Accumulator) ->
     Acc;
 process_events([done | _], Acc, _Callback, _Accumulator) ->
-    Acc;
+    %% 收到 [DONE]：流正常结束。finalizer 据此区分「没给 finish_reason 但流
+    %% 完整」与「流被截断」。
+    Acc#{stream_done => true};
 process_events([skip | Rest], Acc, Callback, Accumulator) ->
     process_events(Rest, Acc, Callback, Accumulator);
 process_events([Event | Rest], Acc, Callback, Accumulator) ->
@@ -282,6 +335,9 @@ process_events([Event | Rest], Acc, Callback, Accumulator) ->
 
 %% @doc 解析 SSE 数据
 %% 返回 {未处理的剩余数据, 解析出的事件列表}
+%%
+%% 按规范冒号后的空格可有可无（DashScope 原生流就是 `data:{...}`），行尾可能
+%% 带 \r（CRLF 分隔的流）。
 -spec parse_sse(binary()) -> {binary(), [map() | done | skip]}.
 parse_sse(Data) ->
     Lines = binary:split(Data, <<"\n">>, [global]),
@@ -296,13 +352,28 @@ parse_sse_lines([<<>>], Acc) ->
 parse_sse_lines([LastLine], Acc) ->
     %% 最后一行可能是不完整的数据，保留到下次处理
     {LastLine, lists:reverse(Acc)};
-parse_sse_lines([<<"data: [DONE]">> | Rest], Acc) ->
-    parse_sse_lines(Rest, [done | Acc]);
-parse_sse_lines([<<"data: ", Json/binary>> | Rest], Acc) ->
-    Event = safe_decode_json(Json),
-    parse_sse_lines(Rest, [Event | Acc]);
-parse_sse_lines([_ | Rest], Acc) ->
-    parse_sse_lines(Rest, Acc).
+parse_sse_lines([Line | Rest], Acc) ->
+    case sse_data(strip_cr(Line)) of
+        {ok, <<"[DONE]">>} ->
+            parse_sse_lines(Rest, [done | Acc]);
+        {ok, Json} ->
+            parse_sse_lines(Rest, [safe_decode_json(Json) | Acc]);
+        none ->
+            parse_sse_lines(Rest, Acc)
+    end.
+
+%% @private 取 data 字段的值（冒号后去掉一个可选空格）
+sse_data(<<"data: ", Value/binary>>) -> {ok, Value};
+sse_data(<<"data:", Value/binary>>) -> {ok, Value};
+sse_data(_) -> none.
+
+%% @private 去掉行尾的 \r
+strip_cr(<<>>) -> <<>>;
+strip_cr(Line) ->
+    case binary:last(Line) of
+        $\r -> binary:part(Line, 0, byte_size(Line) - 1);
+        _ -> Line
+    end.
 
 %% @private 安全解析 JSON
 -spec safe_decode_json(binary()) -> map() | skip.

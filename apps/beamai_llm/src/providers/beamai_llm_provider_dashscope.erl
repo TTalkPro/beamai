@@ -235,6 +235,11 @@ accumulate_event(#{<<"choices">> := [#{<<"delta">> := Delta} | _]} = Event, Acc)
     FinishReason = extract_finish_reason_openai(Event, Acc),
     accumulate_content(Content, FinishReason, Event, Acc);
 
+%% 流中途的错误事件（原生格式：顶层 code / message，没有 output）
+accumulate_event(#{<<"code">> := Code, <<"message">> := _} = Event, Acc)
+  when is_binary(Code), Code =/= <<>> ->
+    Acc#{stream_error => Event};
+
 accumulate_event(_, Acc) ->
     Acc.
 
@@ -345,6 +350,8 @@ extract_usage(_, Acc) ->
 %% 把累加的 content / tool_calls / finish_reason / usage 重建为 DashScope
 %% 原始响应结构，再交给 from_dashscope 解析，使流式与同步结构完全一致。
 -spec finalize_dashscope_stream(map()) -> {ok, map()} | {error, term()}.
+finalize_dashscope_stream(#{stream_error := Error}) ->
+    {error, {api_error, Error}};
 finalize_dashscope_stream(Acc) ->
     Message0 = #{
         <<"role">> => <<"assistant">>,
@@ -354,11 +361,10 @@ finalize_dashscope_stream(Acc) ->
         [] -> Message0;
         Calls -> Message0#{<<"tool_calls">> => [rebuild_raw_tool_call(C) || C <- Calls]}
     end,
-    FinishReason = case maps:get(finish_reason, Acc, <<>>) of
-        <<>> -> <<"stop">>;
-        FR when is_binary(FR) -> FR;
-        _ -> <<"stop">>
-    end,
+    %% 原生流没有 [DONE]，正常结束的最后一个事件必带 finish_reason；
+    %% 缺了（或一直是 "null"）就是被截断
+    FinishReason = beamai_llm_provider_common:stream_finish_reason(
+                     Acc, <<"stop">>, <<"length">>),
     AccUsage = maps:get(usage, Acc, #{}),
     Raw = #{
         <<"request_id">> => maps:get(id, Acc, <<>>),

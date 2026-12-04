@@ -80,6 +80,7 @@
     finalize_completions_stream/2,
     accumulate_responses_event/2,
     finalize_responses_stream/1,
+    stream_finish_reason/3,
 
     %% 响应解析
     parse_tool_calls/1,
@@ -306,6 +307,10 @@ accumulate_openai_event(#{<<"choices">> := [Choice | _]} = Event, Acc) when is_m
 accumulate_openai_event(#{<<"usage">> := Usage} = Event, Acc) when is_map(Usage) ->
     %% include_usage 模式：末尾 chunk 的 choices 为空，仅携带 usage
     capture_raw_usage(Event, merge_openai_event_meta(Event, Acc));
+accumulate_openai_event(#{<<"error">> := Error}, Acc) ->
+    %% 流中途的错误事件（OpenRouter / vLLM 等在 200 流里发 {"error": {...}}）：
+    %% 记下来，finalize 时返回错误，而不是把半截内容当成功
+    Acc#{stream_error => Error};
 accumulate_openai_event(_, Acc) ->
     Acc.
 
@@ -326,6 +331,8 @@ accumulate_openai_event(_, Acc) ->
 %% @param Provider Provider 标识（决定使用哪个解析器）
 %% @returns {ok, 统一响应} | {error, Reason}
 -spec finalize_openai_stream(map(), atom()) -> {ok, map()} | {error, term()}.
+finalize_openai_stream(#{stream_error := Error}, _Provider) ->
+    {error, {api_error, Error}};
 finalize_openai_stream(Acc, Provider) ->
     Raw = build_openai_raw_response(Acc),
     beamai_llm_response_parser:from_provider(Raw, Provider).
@@ -378,6 +385,28 @@ merge_tool_call_delta(TC, Map) when is_map(TC) ->
 merge_tool_call_delta(_, Map) ->
     Map.
 
+%% @doc 流式收尾时的 finish_reason（原始 provider 词表）
+%%
+%% 以前没收到 finish_reason 就一律补 "stop"，被截断的流（连接中断、代理掐断）
+%% 于是报成 complete。现在：
+%% - 收到了 finish_reason：原样用；
+%% - 没收到，但收到了 [DONE]（stream_done）：流完整，用 Complete；
+%% - 两样都没有：流被截断，用 Truncated（各 provider 词表里映射为
+%%   length_limit 的那个值，与 Responses 路径 status=incomplete 的处理一致）。
+%%
+%% "null" 也当作没收到（DashScope 原生流中间事件的 finish_reason 是字符串 "null"）。
+-spec stream_finish_reason(map(), binary(), binary()) -> binary().
+stream_finish_reason(Acc, Complete, Truncated) ->
+    case maps:get(finish_reason, Acc, <<>>) of
+        FR when is_binary(FR), FR =/= <<>>, FR =/= <<"null">> ->
+            FR;
+        _ ->
+            case maps:get(stream_done, Acc, false) of
+                true -> Complete;
+                false -> Truncated
+            end
+    end.
+
 %% @private 更新完成原因（保留最新非空值）
 update_finish_reason(FR, Acc) when is_binary(FR), FR =/= <<>> ->
     Acc#{finish_reason => FR};
@@ -393,11 +422,7 @@ capture_raw_usage(_, Acc) ->
 %% @private 从累加器重建 OpenAI 原始响应
 build_openai_raw_response(Acc) ->
     Message = build_openai_raw_message(Acc),
-    FinishReason = case maps:get(finish_reason, Acc, <<>>) of
-        <<>> -> <<"stop">>;
-        FR when is_binary(FR) -> FR;
-        _ -> <<"stop">>
-    end,
+    FinishReason = stream_finish_reason(Acc, <<"stop">>, <<"length">>),
     #{
         <<"id">> => maps:get(id, Acc, <<>>),
         <<"model">> => maps:get(model, Acc, <<>>),
@@ -458,6 +483,8 @@ accumulate_completions_event(#{<<"choices">> := [Choice | _]} = Event, Acc) when
     capture_raw_usage(Event, Acc3);
 accumulate_completions_event(#{<<"usage">> := Usage} = Event, Acc) when is_map(Usage) ->
     capture_raw_usage(Event, merge_openai_event_meta(Event, Acc));
+accumulate_completions_event(#{<<"error">> := Error}, Acc) ->
+    Acc#{stream_error => Error};
 accumulate_completions_event(_, Acc) ->
     Acc.
 
@@ -471,12 +498,10 @@ accumulate_completions_event(_, Acc) ->
 %% @returns {ok, 统一响应} | {error, Reason}
 -spec finalize_completions_stream(map(), fun((map()) -> {ok, map()} | {error, term()})) ->
     {ok, map()} | {error, term()}.
+finalize_completions_stream(#{stream_error := Error}, _Parser) ->
+    {error, {api_error, Error}};
 finalize_completions_stream(Acc, Parser) ->
-    FinishReason = case maps:get(finish_reason, Acc, <<>>) of
-        <<>> -> <<"stop">>;
-        FR when is_binary(FR) -> FR;
-        _ -> <<"stop">>
-    end,
+    FinishReason = stream_finish_reason(Acc, <<"stop">>, <<"length">>),
     Raw = #{
         <<"id">> => maps:get(id, Acc, <<>>),
         <<"model">> => maps:get(model, Acc, <<>>),
@@ -691,13 +716,19 @@ accumulate_anthropic_event(_, Acc) ->
 finalize_anthropic_stream(#{error := Error}) ->
     {error, {api_error, Error}};
 finalize_anthropic_stream(Acc) ->
+    %% Anthropic 正常结束必有 message_delta.stop_reason；没有就是被截断，
+    %% 报 max_tokens（→ length_limit），不再落到 unknown 而被当成可用结果
+    StopReason = case maps:get(finish_reason, Acc, null) of
+        SR when is_binary(SR), SR =/= <<>> -> SR;
+        _ -> <<"max_tokens">>
+    end,
     Raw = #{
         <<"id">> => maps:get(id, Acc, <<>>),
         <<"model">> => maps:get(model, Acc, <<>>),
         <<"type">> => <<"message">>,
         <<"role">> => <<"assistant">>,
         <<"content">> => build_anthropic_raw_blocks(maps:get(blocks, Acc, #{})),
-        <<"stop_reason">> => maps:get(finish_reason, Acc, null),
+        <<"stop_reason">> => StopReason,
         <<"stop_sequence">> => maps:get(stop_sequence, Acc, null),
         <<"usage">> => maps:get(usage_raw, Acc, #{})
     },

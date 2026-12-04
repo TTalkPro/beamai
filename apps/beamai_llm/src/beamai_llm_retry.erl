@@ -27,7 +27,10 @@
 -type retry_opts() :: #{
     max_retries := non_neg_integer(),
     retry_delay := pos_integer(),
-    on_retry := fun((map()) -> any()) | undefined
+    on_retry := fun((map()) -> any()) | undefined,
+    %% 可选：重试前再问一次「现在还能重试吗」。流式请求用它表达「第一个事件
+    %% 已经交给回调，再重跑会重复投递」——错误本身可重试也不再重试。
+    can_retry => fun(() -> boolean())
 }.
 
 -export_type([retry_opts/0]).
@@ -74,7 +77,7 @@ run(Fun, RetryOpts, Attempt) ->
         {ok, _} = Success ->
             Success;
         {error, Reason} = Error ->
-            case is_retryable(Reason) of
+            case is_retryable(Reason) andalso can_retry(RetryOpts) of
                 true ->
                     Delay = compute_delay(RetryOpts, Attempt, Reason),
                     invoke_retry_callback(RetryOpts, #{
@@ -110,6 +113,13 @@ compute_delay(RetryOpts, Attempt, Reason) ->
 %%====================================================================
 %% 内部函数
 %%====================================================================
+
+can_retry(#{can_retry := Fun}) when is_function(Fun, 0) ->
+    try Fun() =:= true
+    catch _:_ -> false
+    end;
+can_retry(_) ->
+    true.
 
 invoke_retry_callback(#{on_retry := undefined}, _) -> ok;
 invoke_retry_callback(#{on_retry := Callback}, RetryState) when is_function(Callback) ->
