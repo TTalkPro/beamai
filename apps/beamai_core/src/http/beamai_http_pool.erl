@@ -78,10 +78,16 @@
     pools = #{} :: #{binary() => [pid()]},
     %% 连接信息: #{ConnPid => #{host, created_at, last_used}}
     conn_info = #{} :: #{pid() => map()},
-    %% 正在使用的连接
-    in_use = #{} :: #{pid() => true},
+    %% 正在使用的连接：#{ConnPid => {借用方 pid, 借用方 monitor ref}}
+    in_use = #{} :: #{pid() => {pid(), reference()} | true},
     %% 配置
-    config :: map()
+    config :: map(),
+    %% 借用方 monitor 反查：#{MRef => ConnPid}（借用方 'DOWN' 时据此收回连接）
+    borrowers = #{} :: #{reference() => pid()},
+    %% 建连中的连接：#{ConnPid => #{from, caller, caller_mref, timer}}
+    %% gun:open 不阻塞；池进程不 await_up，等 gun_up 消息再回复等待者。
+    %% 等待者在建连期间死掉时 from 置 undefined，建好后直接放进空闲池。
+    connecting = #{} :: #{pid() => map()}
 }).
 
 -type pool_name() :: http_pool_short | http_pool_stream | http_pool_longpoll.
@@ -192,31 +198,36 @@ init([PoolName, Config]) ->
 
     {ok, #state{name = PoolName, config = FullConfig}}.
 
-handle_call({get_connection, Url, Opts}, _From, State) ->
+handle_call({get_connection, Url, Opts}, From, State) ->
     CallStartedAt = erlang:monotonic_time(millisecond),
-    WasKnown = fun(Pid) -> maps:is_key(Pid, State#state.conn_info) end,
-    case do_get_connection(Url, Opts, State) of
+    case do_get_connection(Url, Opts, From, State) of
         {ok, ConnPid, NewState} ->
+            %% 只有复用空闲连接会同步返回；新建连接走 {pending, _}
             dispatch_pool(debug, State, [beamai, http_pool, reused],
-                          #{wait_time_ms => elapsed_ms(CallStartedAt)},
-                          WasKnown(ConnPid)),
+                          #{wait_time_ms => elapsed_ms(CallStartedAt)}, true),
             {reply, {ok, ConnPid}, NewState};
+        {pending, NewState} ->
+            %% 建连中：gun_up / 超时 / 'DOWN' 时再 gen_server:reply
+            {noreply, NewState};
         {error, Reason} ->
             {reply, {error, Reason}, State}
     end;
 
 handle_call(close_all, _From, State) ->
     do_close_all(State),
-    {reply, ok, State#state{pools = #{}, conn_info = #{}, in_use = #{}}};
+    {reply, ok, State#state{pools = #{}, conn_info = #{}, in_use = #{},
+                            borrowers = #{}, connecting = #{}}};
 
 handle_call(stats, _From, #state{name = Name, pools = Pools, conn_info = ConnInfo,
-                                 in_use = InUse, config = Config} = State) ->
+                                 in_use = InUse, connecting = Connecting,
+                                 config = Config} = State) ->
     Stats = #{
         name => Name,
         pools => maps:map(fun(_, Conns) -> length(Conns) end, Pools),
         total_connections => maps:size(ConnInfo),
         in_use => maps:size(InUse),
-        idle => maps:size(ConnInfo) - maps:size(InUse),
+        connecting => maps:size(Connecting),
+        idle => maps:size(ConnInfo) - maps:size(InUse) - maps:size(Connecting),
         %% 回显生效配置，便于运维核对 sys.config 是否真正生效
         config => Config
     },
@@ -244,14 +255,30 @@ handle_info(cleanup_idle, State) ->
     erlang:send_after(?CLEANUP_INTERVAL, self(), cleanup_idle),
     {noreply, NewState};
 
-handle_info({'DOWN', _Ref, process, ConnPid, _Reason}, State) ->
-    %% 连接进程退出，从池中移除
-    NewState = do_remove_connection(ConnPid, State),
-    {noreply, NewState};
+handle_info({'DOWN', MRef, process, Pid, Reason},
+            #state{borrowers = Borrowers, connecting = Connecting} = State) ->
+    case maps:take(MRef, Borrowers) of
+        {ConnPid, Rest} ->
+            %% 借用方退出
+            {noreply, borrower_down(ConnPid, State#state{borrowers = Rest})};
+        error when is_map_key(Pid, Connecting) ->
+            %% 建连期间连接进程退出（gun 重试用尽等）
+            {noreply, fail_connecting(Pid, {down, Reason}, State)};
+        error ->
+            %% 连接进程退出，从池中移除
+            {noreply, do_remove_connection(Pid, State)}
+    end;
 
-handle_info({gun_up, _ConnPid, _Protocol}, State) ->
-    %% Gun 连接就绪
-    {noreply, State};
+handle_info({gun_up, ConnPid, _Protocol}, State) ->
+    %% Gun 连接就绪：若是建连中的连接，交给等待者
+    {noreply, connection_up(ConnPid, State)};
+
+handle_info({timeout, _TRef, {connect_timeout, ConnPid}},
+            #state{connecting = Connecting} = State) ->
+    case maps:is_key(ConnPid, Connecting) of
+        true -> {noreply, fail_connecting(ConnPid, timeout, State)};
+        false -> {noreply, State}
+    end;
 
 handle_info({gun_down, ConnPid, _Protocol, _Reason, _KilledStreams}, State) ->
     %% Gun 连接断开
@@ -313,10 +340,22 @@ validate_tls_insecure(Other) ->
     error({invalid_tls_insecure, Other}).
 
 %% @private 获取连接
-do_get_connection(Url, _Opts, #state{pools = Pools, conn_info = ConnInfo,
-                                     in_use = InUse, config = Config} = State) ->
+%%
+%% 非法 URL 必须在这里变成错误返回：handle_call 里 throw 会被 gen_server 当作
+%% 回调返回值（bad_return_value），池进程崩溃重启、所有连接一起断。
+do_get_connection(Url, Opts, From, State) ->
     UrlBin = beamai_utils:to_binary(Url),
-    {Host, Port, Transport} = parse_url(UrlBin),
+    try parse_url(UrlBin) of
+        {Host, Port, Transport} ->
+            do_get_connection(Host, Port, Transport, Opts, From, State)
+    catch
+        throw:{invalid_url, _} = Invalid -> {error, Invalid};
+        error:_ -> {error, {invalid_url, UrlBin}}
+    end.
+
+do_get_connection(Host, Port, Transport, _Opts, {Caller, _} = From,
+                  #state{pools = Pools, conn_info = ConnInfo,
+                         in_use = InUse, config = Config} = State) ->
     HostKey = make_host_key(Host, Port, Transport),
 
     %% 尝试从池中获取空闲连接
@@ -326,8 +365,9 @@ do_get_connection(Url, _Opts, #state{pools = Pools, conn_info = ConnInfo,
             NewConnInfo = maps:update_with(ConnPid,
                 fun(Info) -> Info#{last_used => erlang:system_time(millisecond)} end,
                 ConnInfo),
-            NewInUse = InUse#{ConnPid => true},
-            {ok, ConnPid, State#state{pools = NewPools, conn_info = NewConnInfo, in_use = NewInUse}};
+            {ok, ConnPid, checkout(ConnPid, Caller,
+                                   State#state{pools = NewPools,
+                                               conn_info = NewConnInfo})};
         none ->
             %% 检查是否可以创建新连接
             MaxConns = maps:get(max_connections_per_host, Config),
@@ -335,7 +375,8 @@ do_get_connection(Url, _Opts, #state{pools = Pools, conn_info = ConnInfo,
             case CurrentCount < MaxConns of
                 true ->
                     %% 创建新连接
-                    create_new_connection(Host, Port, Transport, HostKey, State);
+                    create_new_connection(Host, Port, Transport, HostKey, From,
+                                          State);
                 false ->
                     {error, pool_exhausted}
             end
@@ -388,8 +429,8 @@ get_idle_from_list([Conn | Rest], InUse) ->
             end
     end.
 
-%% @private 创建新连接
-create_new_connection(Host, Port, Transport, HostKey,
+%% @private 创建新连接（异步：不在池进程里 await_up）
+create_new_connection(Host, Port, Transport, HostKey, From,
                       #state{config = Config} = State) ->
     ConnTimeout = maps:get(connect_timeout, Config),
     case get_tls_opts(Config) of
@@ -400,62 +441,151 @@ create_new_connection(Host, Port, Transport, HostKey,
                 protocols => maps:get(protocols, Config),
                 tls_opts => TlsOpts
             },
-            gun_open_and_await(Host, Port, GunOpts, ConnTimeout, HostKey, State);
+            gun_open_async(Host, Port, GunOpts, ConnTimeout, HostKey, From, State);
         {error, Reason} ->
             {error, {tls_config_failed, Reason}}
     end.
 
-%% @private 打开 Gun 连接并等待就绪
-gun_open_and_await(Host, Port, GunOpts, ConnTimeout, HostKey,
-                   #state{conn_info = ConnInfo, in_use = InUse} = State) ->
+%% @private 打开 Gun 连接并登记为建连中
+%%
+%% 过去这里在 handle_call 里 gun:await_up 最长 connect_timeout（默认 30 s），
+%% 一个慢 TLS / 黑洞主机就卡住整个池（包括复用空闲连接、访问其他主机）。
+%% 现在 gun:open 后立即返回 {pending, _}：名额先占上（conn_info 已登记），
+%% gun_up 到达时回复等待者，定时器到点或连接进程 'DOWN' 时回复错误。
+gun_open_async(Host, Port, GunOpts, ConnTimeout, HostKey, {Caller, _} = From,
+               #state{conn_info = ConnInfo, borrowers = Borrowers,
+                      connecting = Connecting} = State) ->
     case gun:open(Host, Port, GunOpts) of
         {ok, ConnPid} ->
             %% 监控连接进程
             erlang:monitor(process, ConnPid),
-
-            %% 等待连接就绪
-            case gun:await_up(ConnPid, ConnTimeout) of
-                {ok, _Protocol} ->
-                    Now = erlang:system_time(millisecond),
-                    NewConnInfo = ConnInfo#{
-                        ConnPid => #{
-                            host_key => HostKey,
-                            created_at => Now,
-                            last_used => Now
-                        }
-                    },
-                    NewInUse = InUse#{ConnPid => true},
-                    %% 新连接不加入池，因为直接使用
-                    {ok, ConnPid, State#state{conn_info = NewConnInfo, in_use = NewInUse}};
-                {error, Reason} ->
-                    gun:close(ConnPid),
-                    {error, {connection_failed, Reason}}
-            end;
+            %% 监控等待者：建连期间它死了，建好的连接直接进空闲池
+            CallerMRef = erlang:monitor(process, Caller),
+            TRef = erlang:start_timer(ConnTimeout, self(),
+                                      {connect_timeout, ConnPid}),
+            Now = erlang:system_time(millisecond),
+            {pending, State#state{
+                conn_info = ConnInfo#{ConnPid => #{host_key => HostKey,
+                                                   created_at => Now,
+                                                   last_used => Now}},
+                borrowers = Borrowers#{CallerMRef => ConnPid},
+                connecting = Connecting#{ConnPid => #{from => From,
+                                                      caller => Caller,
+                                                      caller_mref => CallerMRef,
+                                                      timer => TRef}}}};
         {error, Reason} ->
             {error, {open_failed, Reason}}
     end.
 
-%% @private 归还连接
-do_return_connection(ConnPid, #state{pools = Pools, conn_info = ConnInfo,
-                                      in_use = InUse} = State) ->
-    case maps:get(ConnPid, ConnInfo, undefined) of
+%% @private 借出：登记 in_use 并监控借用方
+checkout(ConnPid, Caller, #state{in_use = InUse, borrowers = Borrowers} = State) ->
+    MRef = erlang:monitor(process, Caller),
+    State#state{in_use = InUse#{ConnPid => {Caller, MRef}},
+                borrowers = Borrowers#{MRef => ConnPid}}.
+
+%% @private 解除借用方监控（归还 / 移除连接时）
+release_borrower(ConnPid, #state{in_use = InUse, borrowers = Borrowers} = State) ->
+    case maps:get(ConnPid, InUse, undefined) of
+        {_Caller, MRef} ->
+            erlang:demonitor(MRef, [flush]),
+            State#state{in_use = maps:remove(ConnPid, InUse),
+                        borrowers = maps:remove(MRef, Borrowers)};
+        _ ->
+            State#state{in_use = maps:remove(ConnPid, InUse)}
+    end.
+
+%% @private 建连完成
+connection_up(ConnPid, #state{connecting = Connecting, pools = Pools,
+                              conn_info = ConnInfo, borrowers = Borrowers} = State) ->
+    case maps:take(ConnPid, Connecting) of
+        {#{from := From, caller := Caller, caller_mref := CallerMRef,
+           timer := TRef}, Rest} ->
+            _ = erlang:cancel_timer(TRef),
+            Now = erlang:system_time(millisecond),
+            NewConnInfo = maps:update_with(ConnPid,
+                fun(Info) -> Info#{last_used => Now} end, ConnInfo),
+            State1 = State#state{connecting = Rest, conn_info = NewConnInfo},
+            case From of
+                undefined ->
+                    %% 等待者已不在：连接放进空闲池给后来者用
+                    #{host_key := HostKey} = maps:get(ConnPid, NewConnInfo),
+                    State1#state{pools = Pools#{HostKey =>
+                                     [ConnPid | maps:get(HostKey, Pools, [])]}};
+                _ ->
+                    %% 新连接不加入空闲池，直接交给等待者；建连时的 monitor
+                    %% 原样转为借用方 monitor
+                    gen_server:reply(From, {ok, ConnPid}),
+                    State1#state{
+                        in_use = (State1#state.in_use)#{ConnPid => {Caller, CallerMRef}},
+                        borrowers = Borrowers#{CallerMRef => ConnPid}}
+            end;
+        error ->
+            %% 已建好的连接断线重连后的 gun_up 等：忽略
+            State
+    end.
+
+%% @private 建连失败（超时 / 连接进程退出）：回复等待者、释放名额
+fail_connecting(ConnPid, Reason, #state{connecting = Connecting,
+                                        borrowers = Borrowers} = State) ->
+    case maps:take(ConnPid, Connecting) of
+        {#{from := From, caller_mref := CallerMRef, timer := TRef}, Rest} ->
+            _ = erlang:cancel_timer(TRef),
+            erlang:demonitor(CallerMRef, [flush]),
+            case From of
+                undefined -> ok;
+                _ -> gen_server:reply(From, {error, {connection_failed, Reason}})
+            end,
+            dispatch_pool(warning, State, [beamai, http_pool, failed],
+                          #{reason_class => connection_failed,
+                            connection_id => telemetry_id(ConnPid)}, From =/= undefined),
+            do_remove_connection(ConnPid,
+                                 State#state{connecting = Rest,
+                                             borrowers = maps:remove(CallerMRef, Borrowers)});
+        error ->
+            State
+    end.
+
+%% @private 借用方退出
+%%
+%% 建连中：标记等待者已不在，建好后放进空闲池。
+%% 已借出：关闭连接——它可能停在半截响应上，不能再给别人用。
+borrower_down(ConnPid, #state{connecting = Connecting} = State) ->
+    case maps:get(ConnPid, Connecting, undefined) of
+        #{} = Pending ->
+            State#state{connecting = Connecting#{ConnPid => Pending#{from => undefined}}};
         undefined ->
-            %% 未知连接
-            State;
-        #{host_key := HostKey} ->
-            %% 从 in_use 移除
-            NewInUse = maps:remove(ConnPid, InUse),
-            %% 检查连接是否存活
+            dispatch_pool(warning, State, [beamai, http_pool, failed],
+                          #{reason_class => borrower_down,
+                            connection_id => telemetry_id(ConnPid)},
+                          known(ConnPid, State)),
+            %% borrowers 里的条目已由调用方摘掉；in_use 由 do_remove_connection 清
+            do_remove_connection(ConnPid,
+                                 State#state{in_use = maps:remove(ConnPid, State#state.in_use)})
+    end.
+
+%% @private 归还连接
+%%
+%% 不在 in_use 里的连接（重复归还、已被借用方 'DOWN' 收回）直接忽略，否则同一
+%% pid 会在空闲列表里出现两次。归还时刷新 last_used：长流跑满 idle_timeout
+%% 后归还，不该在下一轮清理时立刻被回收。
+do_return_connection(ConnPid, #state{conn_info = ConnInfo, in_use = InUse} = State) ->
+    case {maps:get(ConnPid, ConnInfo, undefined), maps:is_key(ConnPid, InUse)} of
+        {#{host_key := HostKey} = Info, true} ->
+            State1 = release_borrower(ConnPid, State),
             case is_process_alive(ConnPid) of
                 true ->
-                    %% 添加到池
+                    Pools = State1#state.pools,
                     HostConns = maps:get(HostKey, Pools, []),
-                    NewPools = Pools#{HostKey => [ConnPid | HostConns]},
-                    State#state{pools = NewPools, in_use = NewInUse};
+                    Now = erlang:system_time(millisecond),
+                    State1#state{
+                        pools = Pools#{HostKey => [ConnPid | HostConns]},
+                        conn_info = ConnInfo#{ConnPid => Info#{last_used => Now}}};
                 false ->
                     %% 连接已死，移除
-                    do_remove_connection(ConnPid, State#state{in_use = NewInUse})
-            end
+                    do_remove_connection(ConnPid, State1)
+            end;
+        _ ->
+            State
     end.
 
 %% @private 移除连接
@@ -465,6 +595,8 @@ do_remove_connection(ConnPid, #state{pools = Pools, conn_info = ConnInfo,
         undefined ->
             State;
         #{host_key := HostKey} ->
+            %% 解除借用方监控（若在借出中）
+            #state{borrowers = Borrowers} = release_borrower(ConnPid, State),
             %% 从池中移除
             HostConns = maps:get(HostKey, Pools, []),
             NewHostConns = lists:delete(ConnPid, HostConns),
@@ -478,21 +610,23 @@ do_remove_connection(ConnPid, #state{pools = Pools, conn_info = ConnInfo,
             State#state{
                 pools = NewPools,
                 conn_info = maps:remove(ConnPid, ConnInfo),
-                in_use = maps:remove(ConnPid, InUse)
+                in_use = maps:remove(ConnPid, InUse),
+                borrowers = Borrowers
             }
     end.
 
 %% @private 清理空闲连接
 do_cleanup_idle(#state{pools = _Pools, conn_info = ConnInfo,
-                        in_use = InUse, config = Config} = State) ->
+                        in_use = InUse, connecting = Connecting,
+                        config = Config} = State) ->
     IdleTimeout = maps:get(idle_timeout, Config),
     Now = erlang:system_time(millisecond),
 
     %% 找出过期的连接
     ExpiredConns = maps:fold(fun(ConnPid, #{last_used := LastUsed}, Acc) ->
-        case maps:is_key(ConnPid, InUse) of
+        case maps:is_key(ConnPid, InUse) orelse maps:is_key(ConnPid, Connecting) of
             true ->
-                %% 正在使用，跳过
+                %% 正在使用或建连中，跳过
                 Acc;
             false ->
                 case Now - LastUsed > IdleTimeout of
@@ -537,10 +671,22 @@ failure_class({connection_failed, _}) -> connection_failed;
 failure_class({open_failed, _}) -> open_failed;
 failure_class({tls_config_failed, _}) -> tls_config_failed;
 failure_class({pool_not_started, _}) -> pool_not_started;
+failure_class({invalid_url, _}) -> invalid_url;
 failure_class(_) -> unknown.
 
-%% @private 关闭所有连接
-do_close_all(#state{conn_info = ConnInfo}) ->
+%% @private 关闭所有连接（建连中的等待者收到错误回复）
+do_close_all(#state{conn_info = ConnInfo, connecting = Connecting,
+                    borrowers = Borrowers}) ->
+    maps:foreach(fun(_ConnPid, #{from := From, timer := TRef}) ->
+        _ = erlang:cancel_timer(TRef),
+        case From of
+            undefined -> ok;
+            _ -> gen_server:reply(From, {error, {connection_failed, closed}})
+        end
+    end, Connecting),
+    maps:foreach(fun(MRef, _ConnPid) ->
+        erlang:demonitor(MRef, [flush])
+    end, Borrowers),
     maps:foreach(fun(ConnPid, _Info) ->
         catch gun:close(ConnPid)
     end, ConnInfo).

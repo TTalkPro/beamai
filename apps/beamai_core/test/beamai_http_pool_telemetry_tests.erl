@@ -18,7 +18,9 @@
                 pools = #{} :: state_map(),
                 conn_info = #{} :: state_map(),
                 in_use = #{} :: state_map(),
-                config = #{} :: pool_config()}).
+                config = #{} :: pool_config(),
+                borrowers = #{} :: state_map(),
+                connecting = #{} :: state_map()}).
 
 telemetry_test_() ->
     {foreach, fun setup/0, fun(_) -> reset() end, [
