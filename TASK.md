@@ -130,6 +130,67 @@ OpenAI provider encode/decode。`run/0` 现在输出统一汇总表，单场景�
 基线数据：[`benchmarks/BASELINE.md`](benchmarks/BASELINE.md)。
 核心场景提交：`42d8bd8`。
 
+### 运行时加固第二轮 — 批次 A–D 全部实施完成（未提交）
+
+> 设计文档：[`designs/runtime_hardening_round2.md`](designs/runtime_hardening_round2.md)
+> 执行清单：[`tasks/runtime_hardening_round2.md`](tasks/runtime_hardening_round2.md)
+
+第一轮之后再读源码，剩下的问题集中在出错之后的收尾：超时 / kill 后进程与连接的去向、
+流式错误路径、HITL 并发。分四批：A 资源生命周期、B 流式错误、C HITL 与子 agent、D 性能。
+
+批次 A 已完成：
+
+- [x] 新增 `beamai_proc`：子进程 link + monitor，等待期间临时 trap_exit 并按原语义处理
+      外来退出信号。batch_timeout / tool_gather_timeout / timeout_filter 到点、或调用方被
+      kill 时，handler 进程随之退出，不再泄漏。
+- [x] 连接池异步建连（不在池进程里 `await_up`）、监控借用方、非法 URL 不再让池崩溃、
+      重复归还被忽略、归还刷新 `last_used`。
+- [x] gun 适配器只在响应完整读完时归还连接；超时、提前结束、gun_error、没读完的错误
+      响应一律关闭连接并 flush 信箱。
+
+批次 A 本地验证：application modules 一致，`rebar3 xref` 0 warning，
+`rebar3 dialyzer` 0 warning，`rebar3 eunit` 902 tests / 0 failures。
+
+批次 B 已完成：
+
+- [x] SSE 解析接受 `data:` 冒号后无空格（DashScope 原生）与 CRLF；`beamai_sse` 同样
+      接受 CRLF、只去一个前导空格、可设缓冲上限；http client 缓冲缺省上限 16 MB。
+- [x] 流式非 2xx 读错误正文，返回与同步路径同形的错误（含 Retry-After），401 / 429 /
+      5xx 分类正确；超时归一为 `{request_failed, _}`。
+- [x] 截断流不再报 complete（没有 finish_reason 且没有 `[DONE]` → `length_limit`）；
+      流中途的 error 事件返回 `{error, {api_error, _}}`。
+- [x] `stream_chat` 在首个事件交给回调之前可重试，之后不重试。
+- [x] 新增流式总时限 `stream_timeout`（与空闲超时 `timeout` 分开）。
+
+批次 B 本地验证：application modules 一致，`rebar3 xref` 0 warning，
+`rebar3 dialyzer` 0 warning，`rebar3 eunit` 925 tests / 0 failures。
+
+批次 C 已完成：
+
+- [x] resume 原子认领暂停（pause_store 新增可选回调 `pause_take` / `pause_exists`）：
+      并发 resume 只有一个成功，被批准的工具只执行一次；续跑出错把快照存回。
+- [x] 子 agent 随调用方（`link_to`）与管理器一起结束；`await` 遇管理器退出立即返回；
+      管理工具按会话校验归属、完成条目缺省 1 小时回收。
+- [x] 事件计数器每个 run 新建；快照带 run_id 与事件序号，跨进程续跑接着编号。
+- [x] 暂停快照检查真正识别 fun / pid / ref / port；每次 run 只问有无暂停；ETS 暂停存储
+      补 prune；timeline 拒绝成环的 fork、ancestry 防死循环。
+
+批次 C 本地验证：application modules 一致，`rebar3 xref` 0 warning，
+`rebar3 dialyzer` 0 warning，`rebar3 eunit` 941 tests / 0 failures。
+
+批次 D 已完成：
+
+- [x] 并发 tool worker 内联执行未声明 timeout 的 handler，每个工具少一次 spawn。
+- [x] telemetry 无 handler 时快速返回；gun 已启动时不再走 application_controller。
+- [x] ETS 记忆逐条存储、调用方直读、可设 `max_messages`；DETS 记忆不再全表扫描；
+      memory_filter 在 LLM 成功后才写入。
+- [x] SSE 新块不含换行时不重新切分缓冲。
+- [x] 新增 5 个基准场景；`benchmarks/BASELINE.md` 新增第二轮同机对比：工具路径
+      p50 中位数 −3%～−14%（批次 A 的回退已收回）。
+
+批次 D 本地验证：application modules 一致，`rebar3 xref` 0 warning，
+`rebar3 dialyzer` 0 warning，`rebar3 eunit` 948 tests / 0 failures。
+
 ## 后续阶段
 
 1. **性能回归跟进**
