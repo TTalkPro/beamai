@@ -162,17 +162,11 @@ refusal_response(Text) ->
 timeout_filter(Ms) when is_integer(Ms), Ms > 0 ->
     beamai_filter:new(<<"timeout">>, #{
         around_tool => fun(Req, _FCtx, Next) ->
-            Parent = self(),
-            {Pid, Ref} = spawn_monitor(fun() -> Parent ! {tf_ok, self(), Next(Req)} end),
-            receive
-                {tf_ok, Pid, Resp} ->
-                    erlang:demonitor(Ref, [flush]),
-                    Resp;
-                {'DOWN', Ref, process, Pid, Reason} ->
-                    throw({tool_filter_crash, Reason})
-            after Ms ->
-                exit(Pid, kill),
-                throw(timeout)
+            %% beamai_proc：子进程被 kill 时它下面的 handler 子进程一起退出
+            case beamai_proc:call(fun() -> Next(Req) end, Ms) of
+                {ok, Resp} -> Resp;
+                {down, Reason} -> throw({tool_filter_crash, Reason});
+                timeout -> throw(timeout)
             end
         end
     }).

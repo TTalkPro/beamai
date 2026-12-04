@@ -79,15 +79,26 @@ execute_isolated(ChatClient, ToolCalls, Context0, Parallel, OnResult, MgrOpts) -
     BatchStartedAt = erlang:monotonic_time(millisecond),
     %% proxy：worker 内每工具完成即把 CallRecord 转回父进程，由父进程触发真回调
     Proxy = fun(CR) -> Parent ! {tcm_on_result, Tag, CR}, ok end,
-    {Pid, MRef} = spawn_monitor(fun() ->
+    %% link + monitor（beamai_proc）：调用方被 kill 时 worker 及其下的工具进程
+    %% 随之退出；worker 崩溃仍经 'DOWN' 合成整批 error，不反向带走调用方
+    Prev = beamai_proc:trap_enter(),
+    {Pid, MRef} = beamai_proc:spawn_child(fun() ->
         Result = beamai_agent_utils:execute_tools(ChatClient, ToolCalls, Context,
                                                   Parallel, Proxy, BatchId),
         Parent ! {tcm_batch_result, Tag, Result}
     end),
     Deadline = deadline(batch_timeout(MgrOpts)),
     %% 失败合成用注入前的 Context0：策略是执行细节，不该渗进返回给调用方的状态
-    await_batch(Tag, Pid, MRef, ToolCalls, Context0, OnResult, Deadline,
-                BatchId, BatchStartedAt).
+    try
+        await_batch(Tag, Pid, MRef, ToolCalls, Context0, OnResult, Deadline,
+                    BatchId, BatchStartedAt, Prev)
+    catch Class:Reason:Stack ->
+        %% OnResult 抛错：别把 worker 留在后台继续跑
+        beamai_proc:kill_child(Pid),
+        erlang:raise(Class, Reason, Stack)
+    after
+        beamai_proc:trap_leave(Prev, [Pid])
+    end.
 
 %% @private infinity 的截止即无截止
 deadline(infinity) -> infinity;
@@ -98,12 +109,17 @@ deadline(Timeout) -> erlang:monotonic_time(millisecond) + Timeout.
 %% 同一发送者到同一接收者的消息保序，故 worker 的 tcm_on_result 必然排在
 %% tcm_batch_result 之前 —— 拿到批结果时进度回调已全部触发过，无需 drain。
 await_batch(Tag, Pid, MRef, ToolCalls, Context, OnResult, Deadline,
-            BatchId, BatchStartedAt) ->
+            BatchId, BatchStartedAt, Prev) ->
     receive
+        {'EXIT', From, Reason} when Prev =:= false, From =/= Pid ->
+            %% 外来退出信号：按不 trap 时的语义处理（见 beamai_proc）
+            continue = beamai_proc:foreign_exit(Reason, [Pid]),
+            await_batch(Tag, Pid, MRef, ToolCalls, Context, OnResult, Deadline,
+                        BatchId, BatchStartedAt, Prev);
         {tcm_on_result, Tag, CallRecord} ->
             _ = OnResult(CallRecord),
             await_batch(Tag, Pid, MRef, ToolCalls, Context, OnResult, Deadline,
-                        BatchId, BatchStartedAt);
+                        BatchId, BatchStartedAt, Prev);
         {tcm_batch_result, Tag, {Msgs, Records, NewCtx}} ->
             erlang:demonitor(MRef, [flush]),
             %% 剥掉下发的执行策略：它是本批的执行细节，不该随 context 穿到下一轮
@@ -117,7 +133,7 @@ await_batch(Tag, Pid, MRef, ToolCalls, Context, OnResult, Deadline,
         %% 仅当调用方显式配了 batch_timeout 才会走到这里（缺省 infinity）：
         %% kill worker，整批合成 timeout
         erlang:demonitor(MRef, [flush]),
-        exit(Pid, kill),
+        beamai_proc:kill_child(Pid),
         drain(Tag),
         synth_batch(ToolCalls, Context, tool_timeout, batch_timeout_exceeded,
                     OnResult, BatchId, BatchStartedAt)

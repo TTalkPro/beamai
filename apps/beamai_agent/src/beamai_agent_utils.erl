@@ -219,18 +219,34 @@ fire_result(OnResult, {_Msg, CallRecord, _Writes} = Result) ->
 %% 经 OnResult 实时可见。显式配了截止才到点 kill 未交付者、为其合成 timeout
 %% error 结果（已完成的结果照常保留）。结果按原 tool_call 顺序（索引）重排，
 %% 屏障处折叠 writes。
+%%
+%% worker 经 beamai_proc 以 link + monitor 起、收集期间临时 trap_exit：本进程被
+%% kill 时 worker（及其下的 handler 子进程）随之退出；worker 崩溃仍只算该工具
+%% 的 error，不反向带走本进程。
 execute_concurrent(ChatClient, ToolCalls, Context, OnResult, BatchId) ->
     Parent = self(),
     Indexed = lists:zip(lists:seq(1, length(ToolCalls)), ToolCalls),
+    Prev = beamai_proc:trap_enter(),
     Workers = lists:foldl(fun({Idx, TC}, Acc) ->
-        {Pid, MRef} = spawn_monitor(fun() ->
+        {Pid, MRef} = beamai_proc:spawn_child(fun() ->
+            %% 本进程只跑这一个工具：未声明 timeout 的 handler 直接内联执行，
+            %% 省一层 spawn（见 beamai_tool:call_handler/4）
+            ok = beamai_tool:mark_isolated_worker(),
             Parent ! {tool_result, self(),
                       run_one_tool(ChatClient, TC, Context, BatchId)}
         end),
         Acc#{Pid => #{idx => Idx, tc => TC, mref => MRef}}
     end, #{}, Indexed),
-    ResultMap = collect_tools(Workers, #{}, deadline(gather_timeout()), OnResult,
-                              BatchId, Context),
+    ResultMap = try
+        collect_tools(Workers, #{}, deadline(gather_timeout()), OnResult,
+                      BatchId, Context, Prev)
+    catch Class:Reason:Stack ->
+        %% OnResult 等回调抛错：别把 worker 留在后台继续跑
+        lists:foreach(fun beamai_proc:kill_child/1, maps:keys(Workers)),
+        beamai_proc:trap_leave(Prev, maps:keys(Workers)),
+        erlang:raise(Class, Reason, Stack)
+    end,
+    beamai_proc:trap_leave(Prev, maps:keys(Workers)),
     Ordered = [maps:get(Idx, ResultMap) || {Idx, _TC} <- Indexed],
     finalize(ChatClient, Context, Ordered).
 
@@ -257,40 +273,47 @@ warn_conflicts(Conflicts) ->
 
 %% @private 收集并发工作进程结果，直到每个 tool 都有结果（idx 为键）或超时
 %% 每个结果落地即触发 OnResult（实时；顺序不确定）。
-collect_tools(Workers, Acc, _Deadline, _OnResult, _BatchId, _Context)
+%% Prev 为进入收集前的 trap_exit 原值：为 false 时外来 'EXIT' 按原语义处理
+%% （见 beamai_proc:foreign_exit/2）；worker 自己的 'EXIT' 不匹配，结果走 'DOWN'。
+collect_tools(Workers, Acc, _Deadline, _OnResult, _BatchId, _Context, _Prev)
   when map_size(Acc) =:= map_size(Workers) ->
     Acc;
-collect_tools(Workers, Acc, Deadline, OnResult, BatchId, Context) ->
+collect_tools(Workers, Acc, Deadline, OnResult, BatchId, Context, Prev) ->
     receive
+        {'EXIT', From, Reason} when Prev =:= false,
+                                    not is_map_key(From, Workers) ->
+            continue = beamai_proc:foreign_exit(Reason, maps:keys(Workers)),
+            collect_tools(Workers, Acc, Deadline, OnResult, BatchId, Context,
+                          Prev);
         {tool_result, Pid, RC} ->
             case maps:get(Pid, Workers, undefined) of
                 undefined ->
                     %% 上一批被 kill 的 worker 在死前发出的迟到结果，忽略
                     collect_tools(Workers, Acc, Deadline, OnResult,
-                                  BatchId, Context);
+                                  BatchId, Context, Prev);
                 #{idx := Idx, mref := MRef} ->
                     erlang:demonitor(MRef, [flush]),
                     _ = fire_result(OnResult, RC),
                     collect_tools(Workers, Acc#{Idx => RC}, Deadline, OnResult,
-                                  BatchId, Context)
+                                  BatchId, Context, Prev)
             end;
         {'DOWN', _MRef, process, Pid, Reason} ->
             case maps:get(Pid, Workers, undefined) of
                 undefined ->
                     collect_tools(Workers, Acc, Deadline, OnResult,
-                                  BatchId, Context);
+                                  BatchId, Context, Prev);
                 #{idx := Idx, tc := TC} ->
                     case maps:is_key(Idx, Acc) of
                         true ->
                             collect_tools(Workers, Acc, Deadline, OnResult,
-	                                          BatchId, Context);
+                                          BatchId, Context, Prev);
                         false ->
                             R = synth_result(TC, tool_worker_crash, Reason),
                             dispatch_tool_lifecycle(
                               error, [beamai, tool, crash], Reason, R, BatchId, Context),
                             _ = fire_result(OnResult, R),
                             collect_tools(Workers, Acc#{Idx => R}, Deadline,
-                                          OnResult, BatchId, Context)
+                                          OnResult, BatchId, Context, Prev)
                     end
             end
     after remaining(Deadline) ->
@@ -313,7 +336,8 @@ kill_pending(Workers, Acc, OnResult, BatchId, Context) ->
                 A;
             false ->
                 erlang:demonitor(MRef, [flush]),
-                exit(Pid, kill),
+                %% 先 unlink 再 kill：否则 killed 沿 link 打回本进程
+                beamai_proc:kill_child(Pid),
                 R = synth_result(TC, tool_timeout, gather_timeout_exceeded),
                 dispatch_tool_lifecycle(
                   warning, [beamai, tool, timeout], gather_timeout_exceeded,

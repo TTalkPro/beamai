@@ -63,6 +63,7 @@
         beamai_telemetry,
         %% 工具
         beamai_id,
+        beamai_proc,
         beamai_tool_error,
         beamai_tool_index,
         beamai_tool_index_keyword,

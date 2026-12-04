@@ -20,6 +20,10 @@
 -define(DEFAULT_TOOL_TIMEOUT, infinity).
 
 %% API - 创建
+
+%% 进程字典标记：当前进程是一个工具独占的可丢弃 worker（见 call_handler/4）
+-define(ISOLATED_KEY, '$beamai_tool_isolated_worker').
+-export([mark_isolated_worker/0]).
 -export([new/2, new/3]).
 -export([validate/1]).
 
@@ -599,36 +603,56 @@ invoke_with_retry(Handler, Args, Context, RetriesLeft, Delay, Timeout) ->
 %% 顺带收窄故障单元：工具内 spawn_link 的子进程崩溃（退出信号绕过 try/catch）
 %% 现在只打死该工具的子进程，经 DOWN 归一为该工具的 error，同批其它工具不受
 %% 牵连。批级 worker 仍是兜底（filter 崩溃等 handler 之外的故障）。
+%%
+%% 子进程经 beamai_proc 以 link + monitor 起：本进程（tool worker / batch worker /
+%% timeout_filter 子进程）被上层 kill 时，handler 子进程随之退出，不再泄漏、不再
+%% 带着副作用跑完。工具代码崩溃不会反向带走本进程（等待期间临时 trap_exit，
+%% 见 beamai_proc）。
+%%
+%% 例外（内联执行）：没有声明 timeout、且当前进程已经是**一个工具独占的**可丢弃
+%% 进程（beamai_agent_utils 的并发 tool worker 会置进程字典标记）时，直接在本
+%% 进程跑 handler。此时再起一层子进程既不为超时（infinity），也不为隔离（worker
+%% 本身就是单工具故障单元、可被上层 kill），只白付一次 spawn 和两次消息拷贝。
+%% 工具代码 spawn_link 的进程崩溃会带走 worker，经并发收集的 'DOWN' 归为该工具
+%% 的 error，故障单元不变。handler 运行期间标记清掉，嵌套的 invoke 照常起子进程。
+call_handler(Handler, Args, Context, infinity) ->
+    case get(?ISOLATED_KEY) of
+        true ->
+            put(?ISOLATED_KEY, false),
+            try apply_handler(Handler, Args, Context)
+            after put(?ISOLATED_KEY, true)
+            end;
+        _ ->
+            call_handler_spawned(Handler, Args, Context, infinity)
+    end;
 call_handler(Handler, Args, Context, Timeout) ->
-    Parent = self(),
-    Tag = make_ref(),
-    {Pid, MRef} = spawn_monitor(fun() ->
-        Parent ! {Tag, apply_handler(Handler, Args, Context)}
-    end),
-    receive
-        {Tag, Result} ->
-            erlang:demonitor(MRef, [flush]),
+    call_handler_spawned(Handler, Args, Context, Timeout).
+
+call_handler_spawned(Handler, Args, Context, Timeout) ->
+    case beamai_proc:call(fun() -> apply_handler(Handler, Args, Context) end,
+                          Timeout) of
+        {ok, Result} ->
             Result;
-        {'DOWN', MRef, process, Pid, Reason} ->
+        {down, Reason} ->
             %% handler 自身 raise 的异常已被 apply_handler 的 try/catch 归一；
             %% 走到这里的是逃出 try/catch 的退出信号（如 link 传播、外部 kill）
-            {error, #{class => exit, reason => Reason, stacktrace => []}}
-    after Timeout ->
-        erlang:demonitor(MRef, [flush]),
-        exit(Pid, kill),
-        drain_handler_reply(Tag),
-        %% reason 用裸原子 tool_timeout：beamai_tool_error:classify/1 据此归为
-        %% transient（超时重试有意义），毫秒数另置一键，不破坏分类模式匹配
-        {error, #{class => timeout, reason => tool_timeout,
-                  timeout_ms => Timeout, stacktrace => []}}
+            {error, #{class => exit, reason => Reason, stacktrace => []}};
+        timeout ->
+            %% reason 用裸原子 tool_timeout：beamai_tool_error:classify/1 据此归为
+            %% transient（超时重试有意义），毫秒数另置一键，不破坏分类模式匹配
+            {error, #{class => timeout, reason => tool_timeout,
+                      timeout_ms => Timeout, stacktrace => []}}
     end.
 
-%% @private 丢弃被 kill 的 handler 进程留在信箱里的迟到回复（Tag 唯一，不误伤）
-drain_handler_reply(Tag) ->
-    receive
-        {Tag, _} -> ok
-    after 0 -> ok
-    end.
+%% @doc 声明当前进程是一个工具独占的可丢弃 worker
+%%
+%% 之后在本进程里 invoke 的、没有声明 timeout 的工具直接内联执行（见
+%% call_handler/4）。只应由"每个工具一个进程、进程可被 kill、崩溃按单工具
+%% 处理"的执行器调用（beamai_agent_utils 的并发路径）。
+-spec mark_isolated_worker() -> ok.
+mark_isolated_worker() ->
+    put(?ISOLATED_KEY, true),
+    ok.
 
 %% @private 四种 handler 形态的实际调用（跑在子进程内）
 %%
