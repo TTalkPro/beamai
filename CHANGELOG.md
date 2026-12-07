@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+## [2.2.0] - 2026-12-07
+
 借鉴 Spring AI 2.1.0 GA 与 Spring AI Agent 0.8.0，设计见
 [designs/spring_ai_borrow.md](designs/spring_ai_borrow.md)，清单见 [tasks/spring_ai_borrow.md](tasks/spring_ai_borrow.md)。
 公共 API 只增不改；唯一的缺省值变化是工具调用上限（见 Changed）。
@@ -36,6 +38,7 @@
 
 ### Changed
 
+- 全部 OTP 应用（`beamai_core`、`beamai_agent`、`beamai_llm`、`beamai_examples`）版本统一升级为 `2.2.0`。
 - ⚠️ **工具调用上限缺省开**（同 Spring AI）：`max_tool_calls` 缺省由 infinity 改为 150，`max_tool_calls_per_tool`
   缺省 40；超限缺省按 `tool_call_limit_mode => tell_model` 处理（超限调用不执行、告诉模型收尾，run 不失败）。
   从前显式设了 `max_tool_calls` 并依赖 `{error, {max_tool_calls, _}}` 的调用方要加 `tool_call_limit_mode => error`；
