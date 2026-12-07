@@ -41,9 +41,16 @@
 -export([from_reason/1, from_reason/2]).
 -export([is_error/1, type/1, status/1, message/1, provider/1,
          retryable/1, retry_after_ms/1, raw/1]).
+-export([content_filtered/2, is_content_filtered/1, content_filter_kind/1]).
 
 -type error_type() :: rate_limit | server_error | client_error | auth |
-                      timeout | network | invalid_response | api_error | unknown.
+                      timeout | network | invalid_response | api_error |
+                      content_filtered | unknown.
+
+%% 拒答错误族：content_filtered ⊃ {guardrail_refusal, provider_filter}
+%% guardrail_refusal：本地 guardrail（safeguard_filter 等）拦下；
+%% provider_filter：provider 安全过滤 / 模型拒绝（finish_reason refusal / content_filtered）
+-type content_filter_kind() :: guardrail_refusal | provider_filter.
 -type llm_error() :: #{
     '__llm_error__' := true,
     type := error_type(),
@@ -55,7 +62,7 @@
     raw := term()
 }.
 
--export_type([llm_error/0, error_type/0]).
+-export_type([llm_error/0, error_type/0, content_filter_kind/0]).
 
 %%====================================================================
 %% 归一化
@@ -139,8 +146,43 @@ classify(missing_model, Provider) ->
 classify(not_supported, Provider) ->
     mk(client_error, undefined, <<"Operation not supported by provider">>, Provider, false, undefined,
        not_supported);
+classify({content_filtered, Detail} = R, Provider) when is_map(Detail) ->
+    Msg = case maps:get(message, Detail, <<>>) of
+        M when is_binary(M), M =/= <<>> -> M;
+        _ -> <<"Content filtered">>
+    end,
+    %% 拒答不可重试：再问一遍只会再被拒
+    mk(content_filtered, undefined, Msg, Provider, false, undefined, R);
 classify(Reason, Provider) ->
     mk(unknown, undefined, to_message(Reason), Provider, false, undefined, Reason).
+
+%%====================================================================
+%% 拒答错误族
+%%====================================================================
+
+%% @doc 构造拒答错误 Reason：`{content_filtered, #{kind, ...}}'
+%%
+%% guardrail 拦截与 provider 安全过滤共用这一个形状（与 beamai_filters 的
+%% `on_refusal => error' 返回值一致），上层只需匹配 `{content_filtered, _}'。
+-spec content_filtered(content_filter_kind(), map()) -> {content_filtered, map()}.
+content_filtered(Kind, Detail) when Kind =:= guardrail_refusal; Kind =:= provider_filter ->
+    {content_filtered, Detail#{kind => Kind}}.
+
+%% @doc 是否属于拒答错误族（接受裸 Reason、{error, Reason} 或归一后的 llm_error）
+-spec is_content_filtered(term()) -> boolean().
+is_content_filtered({error, R}) -> is_content_filtered(R);
+is_content_filtered({content_filtered, _}) -> true;
+is_content_filtered(#{'__llm_error__' := true, type := content_filtered}) -> true;
+is_content_filtered(_) -> false.
+
+%% @doc 拒答错误的子类（不是拒答返回 undefined）
+-spec content_filter_kind(term()) -> content_filter_kind() | undefined.
+content_filter_kind({error, R}) -> content_filter_kind(R);
+content_filter_kind({content_filtered, #{kind := K}}) -> K;
+content_filter_kind({content_filtered, _}) -> provider_filter;
+content_filter_kind(#{'__llm_error__' := true, type := content_filtered, raw := R}) ->
+    content_filter_kind(R);
+content_filter_kind(_) -> undefined.
 
 %%====================================================================
 %% 访问器

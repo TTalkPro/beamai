@@ -2,6 +2,47 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 格式。
 
+## [Unreleased]
+
+借鉴 Spring AI 2.1.0 GA 与 Spring AI Agent 0.8.0，设计见
+[designs/spring_ai_borrow.md](designs/spring_ai_borrow.md)，清单见 [tasks/spring_ai_borrow.md](tasks/spring_ai_borrow.md)。
+公共 API 只增不改；唯一的缺省值变化是工具调用上限（见 Changed）。
+
+### Added
+
+- `beamai_chat_response:finish_category/1`、`raw_finish_reason/1`、`is_refusal/1`；`beamai_message:parts/1`。
+- Anthropic 不认识的内容块保留为 `#{type := unknown, raw := map()}`，下一轮原样回放（此前被丢弃）。
+- **工具确认**：tool spec `requires_confirmation => true`（`beamai_tool:requires_confirmation/1`），或 agent 配置
+  `confirmation => #{tools, match}`。命中时整批不执行、以 `confirmation` 类型中断（事件 `approval_requested`），
+  `beamai_agent:confirm/2,3` 逐个决策（approve / `{approve, Args}` / reject / `{reject, Note}`）后整批按原序执行。
+- agent 配置 `tools => [ToolSpec]`。
+- **每工具调用上限** `max_tool_calls_per_tool` 与 `tool_call_limit_mode => error | tell_model`（tell_model 时
+  超限调用不执行、合成"已达上限"结果交给模型）。缺省每工具 40、模式 tell_model。
+- `run_result.total_usage` 与最终响应 `metadata.total_usage`：一次 run 内全部模型调用的累计用量。
+- `validation_turn_filter/3`；校验类 filter 遇到拒答**不重试**，`on_refusal => error` 时返回
+  `{error, {content_filtered, ...}}`；`safeguard_filter` 合成的拒答带 `metadata.guardrail_refusal`。
+- `beamai_llm_error` 拒答错误族：类型 `content_filtered`（不可重试）、`content_filtered/2`、
+  `is_content_filtered/1`、`content_filter_kind/1`。
+- **Decision**：题目可为 `[{Id, Q}]` 列表（保序，`ordered_answers/1`）；单题拒答 `#{type := refused}` 与
+  `is_refused/2`；访问器 `is_yes/2,3`、`ranked_options/2`、`nearest_level/2`、`expected_level/2`、
+  `rounded_level/2`；聊天模型兜底 provider `chat`（`beamai_decision_provider_chat`，概率未校准）；
+  `beamai_decision_uses:rerank/4`、`filter/4`；`beamai_decision_tool_index`；`beamai_decision_judge`
+  （`new/2`、`evaluate/2,3`、`self_refine_filter/2,3`）。
+- `beamai_parallel:run/2`：并发分支 + 选择策略（all / first / `{first, N}` / `{first_matching, P}` /
+  `{at_least, N, T}` / `{succeeded_within, T}` / `{with_timeout, P, T}`），未选中分支被 kill。
+- 子 agent 上下文传播：`beamai_agent_delegate` 配置 `context_mode => isolated | forked | delegated | fun`、
+  `parent_memory`、`parent_window`；新增只读种子记忆 `beamai_agent_seed_memory`。
+- `beamai_agent_event:async_consumer/1,2`：异步、保序、失败隔离的事件消费者（`max_queue` / `on_drop` / `owner`）。
+
+### Changed
+
+- ⚠️ **工具调用上限缺省开**（同 Spring AI）：`max_tool_calls` 缺省由 infinity 改为 150，`max_tool_calls_per_tool`
+  缺省 40；超限缺省按 `tool_call_limit_mode => tell_model` 处理（超限调用不执行、告诉模型收尾，run 不失败）。
+  从前显式设了 `max_tool_calls` 并依赖 `{error, {max_tool_calls, _}}` 的调用方要加 `tool_call_limit_mode => error`；
+  要完全恢复旧行为再把两个上限设为 `infinity`。
+- 拒答响应经过 `validation_turn_filter` / `schema_validation_turn_filter` 时不再被当作"格式不对"重试
+  （此前会把拒答重试到上限）。
+
 ## [2.1.0] - 2026-12-04
 
 ### Added

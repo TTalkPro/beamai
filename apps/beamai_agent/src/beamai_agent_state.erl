@@ -35,7 +35,10 @@
     conversation_id := binary(),    %% 本 agent 的会话标识，用于在记忆内定位历史
     system_prompt := binary() | undefined, %% 系统提示词
     max_tool_iterations := pos_integer(),  %% tool loop 最大迭代次数
-    max_tool_calls := pos_integer() | infinity, %% 整轮 run 的工具调用总数上限（默认 infinity）
+    max_tool_calls := pos_integer() | infinity, %% 整轮 run 的工具调用总数上限（默认 150）
+    max_tool_calls_per_tool := pos_integer() | infinity, %% 每个工具的调用上限（默认 40）
+    tool_call_limit_mode := error | tell_model, %% 触限：告诉模型后继续（默认）/ 报错
+    confirmation := map(),          %% 工具确认策略 #{tools, match}（默认 #{}）
     parallel_tools := boolean(),           %% 一轮多个 tool_call 是否并发执行（默认 true）
     callbacks := beamai_agent_callbacks:callbacks(), %% 回调函数表
     event_consumers := [beamai_agent_event:consumer()], %% 统一事件消费器
@@ -95,13 +98,19 @@
 %%   ChatClient — 预构建的 ChatClient 实例（与 llm/plugins 互斥）
 %%   llm — LLM 配置，支持 {Provider, Opts} 元组或 config() map
 %%   plugins — 要加载的 plugin 模块列表 [module()]
+%%   tools — 直接给出的工具规格列表 [beamai_tool:tool_spec()]（与 plugins 并用）
 %%   system_prompt — 系统提示词（binary）
 %%   max_tool_iterations — 最大 tool loop 迭代次数（默认 10）
-%%   max_tool_calls — 整轮 run 的工具调用总数上限（默认 infinity，即不设限）。
+%%   max_tool_calls — 整轮 run 的工具调用总数上限（默认 150，同 Spring AI；infinity = 不设限）。
 %%     与 max_tool_iterations 正交：后者限"来回几轮"，前者限"总共调了多少次工具"
 %%     ——一轮可以并发调 20 个工具，迭代上限拦不住。
-%%     缺省不设限：框架不替调用者判断"调几次算太多"（与 tool/gather/batch
-%%     三层超时的缺省一致）。
+%%   max_tool_calls_per_tool — 每个工具在一轮 run 内的调用上限（默认 40，同 Spring AI；
+%%     infinity = 不设限）
+%%   tool_call_limit_mode — 触及调用上限时：tell_model（默认，超限的调用不执行，
+%%     合成"已达上限"结果交模型，循环继续）| error（run 返回错误）
+%%   confirmation — 工具确认策略（tool spec 的 requires_confirmation 之外）：
+%%     #{tools => [Name], match => fun((Name, Args, Spec | undefined) -> boolean())}。
+%%     命中则整批暂停（interrupt_type = confirmation），用 beamai_agent:confirm/2,3 决策
 %%   parallel_tools — 一轮多个 tool_call 是否并发执行（默认 true；false 则串行）
 %%   callbacks — 观察性回调 map（参见 beamai_agent_callbacks:callbacks()）
 %%   event_consumers — 统一事件消费器列表（观测用，不改变执行流程）
@@ -141,7 +150,10 @@ create(Config) ->
             conversation_id => maps:get(conversation_id, Config, beamai_id:gen_id(<<"conv">>)),
             system_prompt => maps:get(system_prompt, Config, undefined),
             max_tool_iterations => maps:get(max_tool_iterations, Config, 10),
-            max_tool_calls => maps:get(max_tool_calls, Config, infinity),
+            max_tool_calls => maps:get(max_tool_calls, Config, 150),
+            max_tool_calls_per_tool => maps:get(max_tool_calls_per_tool, Config, 40),
+            tool_call_limit_mode => maps:get(tool_call_limit_mode, Config, tell_model),
+            confirmation => maps:get(confirmation, Config, #{}),
             parallel_tools => maps:get(parallel_tools, Config, true),
             callbacks => Callbacks,
             event_consumers => EventConsumers,
@@ -234,7 +246,12 @@ build_chat_client(Config) ->
     end,
     K0 = beamai_chat_client:new(Settings),
     K1 = add_chat_model(K0, Config),
-    add_plugins(K1, Config).
+    K2 = add_plugins(K1, Config),
+    %% tools：直接给出的工具规格列表（beamai_tool:tool_spec()），可与 plugins 并用
+    case maps:get(tools, Config, []) of
+        [] -> K2;
+        Tools when is_list(Tools) -> beamai_chat_client:add_tools(K2, Tools)
+    end.
 
 %%====================================================================
 %% 内部函数

@@ -56,12 +56,15 @@
     criteria => #{binary() => binary() | null} | [binary()]
 }.
 
--type questions() :: #{binary() | atom() => question()}.
+%% map（无序）或 [{Id, Question}]（保序，回答按此顺序返回）
+-type questions() :: #{binary() | atom() => question()} | [{binary() | atom(), question()}].
 
 %% 决策请求（已归一：state / questions 均为 binary 键的 wire 结构）
 -type request() :: #{
     state := map(),
     questions := #{binary() => map()},
+    %% 题目顺序（题目以列表给出时为声明序，map 时按 id 排序）
+    order => [binary()],
     extra => map()
 }.
 
@@ -72,6 +75,8 @@
     #{type := noul, probability := float()} |
     #{type := score, score := float(), confidence := float() | undefined,
       probabilities := #{binary() => float()}, legend := #{binary() => binary()}} |
+    %% 单题拒答：其它题照常作答，整次调用不失败（对标 Spring AI 2.1 RefusalAnswer）
+    #{type := refused, reason := binary()} |
     #{type := unknown, raw := term()}.
 
 %% Token 使用统计（System One 只计输入 token；没有回答 token 的概念）
@@ -86,6 +91,8 @@
     model := binary(),
     provider := atom(),
     answers := #{binary() => answer()},
+    %% 题目顺序（beamai_decision:decide/4 填入；ordered_answers/1 按它返回）
+    order => [binary()],
     usage := usage(),
     raw := map(),
     metadata := map()

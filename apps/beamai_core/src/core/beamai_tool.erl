@@ -40,6 +40,7 @@
 -export([is_serial/1]).
 -export([is_sensitive/1]).
 -export([is_return_direct/1]).
+-export([requires_confirmation/1]).
 
 %% API - 工具调用协议
 -export([parse_tool_call/1, encode_result/1, result_content/1, result_text/1]).
@@ -93,6 +94,10 @@
     %% 语义为整批 AND：一批 tool_calls 全部标注才直返（见 beamai_agent_tool_loop），
     %% 混批时任一未标注即照常回灌——否则未标注工具的结果会被静默丢弃。
     return_direct => boolean(),
+    %% requires_confirmation：模型调用它时，agent 在执行本批**任何**调用之前暂停，
+    %% 把整批待确认调用交给应用逐个决策（beamai_agent:confirm/2,3；对标 Spring AI
+    %% 2.1 工具确认）。缺省 false。也可写在 metadata.requires_confirmation。
+    requires_confirmation => boolean(),
     filters => [filter_ref()],
     metadata => map()
 }.
@@ -329,6 +334,12 @@ is_sensitive(_) -> false.
 -spec is_return_direct(tool_spec()) -> boolean().
 is_return_direct(#{return_direct := true}) -> true;
 is_return_direct(_) -> false.
+
+%% @doc 调用前是否需要应用确认（`requires_confirmation' 或 metadata 里的同名键）
+-spec requires_confirmation(tool_spec()) -> boolean().
+requires_confirmation(#{requires_confirmation := true}) -> true;
+requires_confirmation(#{metadata := #{requires_confirmation := true}}) -> true;
+requires_confirmation(_) -> false.
 
 %%====================================================================
 %% API - 工具调用协议

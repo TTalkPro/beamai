@@ -37,13 +37,14 @@ Unified abstraction layer for LLM responses:
 
 - **beamai_chat_response** - Unified LLM response accessors (content, tool_calls, usage, etc.)
 - **beamai_chat_request** - A single invocation input (messages + per-call options), mirroring Spring AI's Prompt
-- **beamai_message** - Message structure (role/content/content_blocks) with provider-native format conversion
+- **beamai_message** - Message structure (role/content/content_blocks) with provider-native format conversion; `parts/1` gives typed parts
+- `beamai_chat_response:finish_category/1`, `raw_finish_reason/1`, `is_refusal/1`; unknown Anthropic content blocks are kept as `#{type := unknown, raw := map()}` and replayed verbatim
 
 ### Filter Subsystem
 
 - **beamai_filter** - Filter hook types (around_turn/around_step/around_chat/around_tool + token_transform)
 - **beamai_filter_chain** - Filter chain composition and execution
-- **beamai_filters** - Built-in filter combinations
+- **beamai_filters** - Built-in filter combinations (validation filters do not retry refusals; `on_refusal => return | error`)
 
 ### Platform Subsystem
 
@@ -53,6 +54,7 @@ Unified abstraction layer for LLM responses:
 - **beamai_tool_error** - Unified tool-call error structure
 - **beamai_tool_search** - Tool search (works with the tool index)
 - **beamai_tool_index** / **beamai_tool_index_keyword** / **beamai_tool_index_regex** - Tool index (keyword / regex implementations)
+- **beamai_parallel** - parallel branches with a selection policy (`all`, `first`, `{first, N}`, `{first_matching, Pred}`, `{at_least, N, T}`, `{succeeded_within, T}`, `{with_timeout, P, T}`)
 
 ### HTTP Subsystem
 

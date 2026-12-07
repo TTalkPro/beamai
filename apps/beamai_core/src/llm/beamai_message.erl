@@ -29,6 +29,7 @@
 %% === 访问器（Accessor）===
 -export([role/1, content/1, get_tool_calls/1, tool_call_id/1, name/1]).
 -export([content_blocks/1]).
+-export([parts/1]).
 
 %% === 谓词（Predicate）===
 -export([is_message/1, is_role/2]).
@@ -37,7 +38,19 @@
 -export([messages/1]).
 
 %% Types
--export_type([message/0, tool_call/0]).
+-export_type([message/0, tool_call/0, part/0]).
+
+%% 中性部件视图（对标 Spring AI 2.1 message parts）：按 provider 原序排列。
+%% reasoning 的 payload 是原始块（thinking+signature / redacted / Responses
+%% reasoning+encrypted_content），回放时适配器原样拼回；unknown 保留原始 JSON。
+-type part() ::
+    #{type := text, text := binary()} |
+    #{type := reasoning, text := binary(), payload := map()} |
+    #{type := tool_call, id := binary(), name := binary(), arguments := term()} |
+    #{type := tool_result, id := binary() | undefined, name := binary() | undefined,
+      content := term()} |
+    #{type := media, part := map()} |
+    #{type := unknown, raw := map()}.
 
 -type message() :: #{
     role := user | assistant | system | tool,
@@ -156,6 +169,25 @@ get_tool_calls(_) -> [].
 content_blocks(#{content_blocks := Blocks}) -> Blocks;
 content_blocks(_) -> [].
 
+%% @doc 消息的有序部件视图（只读，不改存储格式）
+%%
+%% 有 content_blocks 时按块原序；否则 content（文本或多模态部件列表）在前、
+%% tool_calls 在后。tool 消息给出一个 tool_result 部件。
+-spec parts(message()) -> [part()].
+parts(#{role := tool} = Msg) ->
+    [#{type => tool_result, id => tool_call_id(Msg), name => name(Msg),
+       content => maps:get(content, Msg, null)}];
+parts(#{content_blocks := [_ | _] = Blocks} = Msg) ->
+    BlockParts = [block_part(B) || B <- Blocks],
+    %% content_blocks 不含 tool_use 时（OpenAI 兼容），tool_calls 补在后面
+    case lists:any(fun(#{type := T}) -> T =:= tool_call end, BlockParts) of
+        true -> BlockParts;
+        false -> BlockParts ++ [call_part(TC) || TC <- get_tool_calls(Msg)]
+    end;
+parts(Msg) ->
+    content_parts(maps:get(content, Msg, null)) ++
+        [call_part(TC) || TC <- get_tool_calls(Msg)].
+
 %% @doc 获取 tool_call_id
 -spec tool_call_id(message()) -> binary() | undefined.
 tool_call_id(#{tool_call_id := Id}) -> Id;
@@ -207,6 +239,34 @@ messages(Pairs) ->
 -spec to_bin(term()) -> binary().
 to_bin(V) ->
     beamai_utils:to_binary(V).
+
+%% @private 内容块 → 部件
+block_part(#{type := text, text := T}) -> #{type => text, text => T};
+block_part(#{type := thinking, thinking := T} = B) -> #{type => reasoning, text => T, payload => B};
+block_part(#{type := redacted_thinking} = B) -> #{type => reasoning, text => <<>>, payload => B};
+block_part(#{type := reasoning} = B) ->
+    #{type => reasoning, text => maps:get(text, B, <<>>), payload => B};
+block_part(#{type := tool_use, id := Id, name := N, input := In}) ->
+    #{type => tool_call, id => Id, name => N, arguments => In};
+block_part(#{type := unknown, raw := Raw}) -> #{type => unknown, raw => Raw};
+block_part(Other) when is_map(Other) -> #{type => unknown, raw => Other}.
+
+%% @private content → 部件
+content_parts(null) -> [];
+content_parts(<<>>) -> [];
+content_parts(Bin) when is_binary(Bin) -> [#{type => text, text => Bin}];
+content_parts(Parts) when is_list(Parts) ->
+    lists:map(fun(#{type := text, text := T}) -> #{type => text, text => T};
+                 (#{<<"type">> := <<"text">>, <<"text">> := T}) -> #{type => text, text => T};
+                 (P) when is_map(P) -> #{type => media, part => P}
+              end, Parts);
+content_parts(_) -> [].
+
+%% @private tool_call（OpenAI 嵌套形状，见 tool_call/0）→ 部件
+call_part(#{id := Id, function := #{name := N} = F}) ->
+    #{type => tool_call, id => Id, name => N, arguments => maps:get(arguments, F, #{})};
+call_part(TC) ->
+    #{type => unknown, raw => TC}.
 
 %% @private 根据 tuple 构建单条消息
 -spec build_one({atom(), term()}) -> message().

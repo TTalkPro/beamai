@@ -64,6 +64,10 @@
         beamai_decision_provider_typesafe,
         beamai_decision_provider_dashscope,
         beamai_decision_provider_mock,
+        beamai_decision_provider_chat,
+        beamai_decision_uses,
+        beamai_decision_tool_index,
+        beamai_decision_judge,
         %% Note: beamai_chat_response 已移至 beamai_core
         %% Adapters
         beamai_llm_message_adapter,

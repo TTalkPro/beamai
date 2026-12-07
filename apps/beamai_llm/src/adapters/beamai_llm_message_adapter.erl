@@ -292,20 +292,38 @@ to_anthropic_message(#{role := tool, content := Content, tool_call_id := Id}) ->
             <<"content">> => ToolResultContent
         }]
     };
+to_anthropic_message(#{role := assistant, tool_calls := Calls,
+                       content_blocks := Blocks} = Msg)
+  when is_list(Calls), Calls =/= [], is_list(Blocks) ->
+    case has_unknown_block(Blocks) of
+        true ->
+            %% 含 provider 原生的未知块（如 server_tool_use）：按块原序整体回放
+            #{<<"role">> => <<"assistant">>,
+              <<"content">> => [format_content_block_anthropic(B) || B <- Blocks]};
+        false ->
+            to_anthropic_message_calls(Msg, Calls)
+    end;
 to_anthropic_message(#{role := assistant, tool_calls := Calls} = Msg) when is_list(Calls), Calls =/= [] ->
-    %% 包含工具调用的助手消息（可能也有 thinking blocks 和文本）
+    to_anthropic_message_calls(Msg, Calls);
+to_anthropic_message(#{role := Role, content := Content} = Msg) ->
+    to_anthropic_message_plain(Role, Content, Msg).
+
+%% @private 带工具调用的助手消息（可能也有 thinking blocks 和文本）
+to_anthropic_message_calls(Msg, Calls) ->
     ThinkingBlocks = format_thinking_blocks(Msg),
     TextBlocks = text_blocks_anthropic(maps:get(content, Msg, null)),
     #{
         <<"role">> => <<"assistant">>,
         <<"content">> => ThinkingBlocks ++ TextBlocks ++ [format_tool_use_anthropic(C) || C <- Calls]
-    };
-to_anthropic_message(#{role := Role, content := Content} = Msg) ->
+    }.
+
+%% @private 普通消息（可能带 content_blocks）
+to_anthropic_message_plain(Role, Content, Msg) ->
     case maps:get(content_blocks, Msg, []) of
         Blocks when is_list(Blocks), Blocks =/= [] ->
-            %% 有 content_blocks 时保留完整结构（含 thinking 块）
+            %% 有 content_blocks 时保留完整结构（含 thinking 块 / 未知原生块）
             HasThinking = lists:any(fun(#{type := T}) -> T =:= thinking orelse T =:= redacted_thinking; (_) -> false end, Blocks),
-            case HasThinking of
+            case HasThinking orelse has_unknown_block(Blocks) of
                 true ->
                     #{<<"role">> => format_role_anthropic(Role),
                       <<"content">> => [format_content_block_anthropic(B) || B <- Blocks]};
@@ -411,8 +429,14 @@ format_content_block_anthropic(#{type := redacted_thinking, data := Data}) ->
     #{<<"type">> => <<"redacted_thinking">>, <<"data">> => Data};
 format_content_block_anthropic(#{type := tool_use, id := Id, name := Name, input := Input}) ->
     #{<<"type">> => <<"tool_use">>, <<"id">> => Id, <<"name">> => Name, <<"input">> => Input};
+format_content_block_anthropic(#{type := unknown, raw := Raw}) when is_map(Raw) ->
+    Raw;
 format_content_block_anthropic(_) ->
     #{<<"type">> => <<"text">>, <<"text">> => <<>>}.
+
+%% @private 是否含 provider 原生的未知块
+has_unknown_block(Blocks) ->
+    lists:any(fun(#{type := unknown}) -> true; (_) -> false end, Blocks).
 
 %% @private 从消息中提取 thinking blocks 并格式化
 format_thinking_blocks(#{content_blocks := Blocks}) when is_list(Blocks) ->
@@ -458,7 +482,7 @@ from_anthropic_message(#{<<"role">> := <<"assistant">>, <<"content">> := Content
         _ -> Base#{tool_calls => ToolCalls}
     end,
     HasThinking = lists:any(fun(#{type := T}) -> T =:= thinking orelse T =:= redacted_thinking; (_) -> false end, ContentBlocks),
-    Base2 = case HasThinking of
+    Base2 = case HasThinking orelse has_unknown_block(ContentBlocks) of
         true -> Base1#{content_blocks => ContentBlocks};
         false -> Base1
     end,
@@ -491,6 +515,8 @@ extract_content_blocks(Content) when is_list(Content) ->
             {true, #{type => redacted_thinking, data => Data}};
         (#{<<"type">> := <<"tool_use">>, <<"id">> := Id, <<"name">> := Name, <<"input">> := Input}) ->
             {true, #{type => tool_use, id => Id, name => Name, input => Input}};
+        (#{<<"type">> := _} = B) ->
+            {true, #{type => unknown, raw => B}};
         (_) -> false
     end, Content).
 

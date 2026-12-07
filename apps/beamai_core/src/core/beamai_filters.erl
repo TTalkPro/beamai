@@ -17,7 +17,7 @@
 
 -export([logging_filter/0, timeout_filter/1, approval_filter/1,
          safeguard_filter/1, safeguard_filter/2,
-         validation_turn_filter/2,
+         validation_turn_filter/2, validation_turn_filter/3,
          schema_validation_turn_filter/2, schema_validation_turn_filter/3,
          token_redact_filter/2, hold_release_filter/1]).
 
@@ -145,7 +145,9 @@ refusal_response(Text) ->
     beamai_chat_response:new(#{
         content => Text,
         finish_reason => content_filtered,
-        metadata => #{safeguard => blocked}
+        %% guardrail_refusal：拒答族标记（beamai_chat_response:is_refusal/1），
+        %% 结构化输出校验见之不重试
+        metadata => #{safeguard => blocked, guardrail_refusal => true}
     }).
 
 %%====================================================================
@@ -212,7 +214,20 @@ approval_filter(ApproveFun) when is_function(ApproveFun, 2) ->
     beamai_filter:filter().
 validation_turn_filter(ValidateFun, MaxRetries)
   when is_function(ValidateFun, 1), is_integer(MaxRetries), MaxRetries >= 0 ->
-    new_validation_filter(<<"validation">>, ValidateFun, MaxRetries).
+    validation_turn_filter(ValidateFun, MaxRetries, #{}).
+
+%% @doc 最终答案校验 filter（带选项）
+%%
+%% **拒答不重试**（对标 Spring AI 2.1）：最终响应是拒答（provider 安全过滤 /
+%% 模型拒绝 / guardrail 合成，见 beamai_chat_response:is_refusal/1）时不当作
+%% "格式不对"去重试——再问一遍只会再被拒一遍、白烧 token。缺省原样返回该响应；
+%% Opts `on_refusal => error' 时返回
+%% `{error, {content_filtered, #{kind => guardrail_refusal | provider_filter, ...}}}'。
+-spec validation_turn_filter(fun((map()) -> ok | {invalid, term()}), non_neg_integer(), map()) ->
+    beamai_filter:filter().
+validation_turn_filter(ValidateFun, MaxRetries, Opts)
+  when is_function(ValidateFun, 1), is_integer(MaxRetries), MaxRetries >= 0, is_map(Opts) ->
+    new_validation_filter(<<"validation">>, ValidateFun, MaxRetries, Opts).
 
 %% @doc 结构化输出 JSON Schema 校验 filter（turn 链）
 %%
@@ -230,6 +245,8 @@ validation_turn_filter(ValidateFun, MaxRetries)
 %% - `code_fence` —— 是否剥离 ```json 围栏再解析（**缺省 true**）。模型即便被
 %%   要求只输出 JSON 也爱裹围栏，Spring 靠原生结构化输出免了这一遭，我们没这
 %%   前提，故缺省宽容。
+%% - `on_refusal` —— 同 validation_turn_filter/3：拒答不重试，缺省原样返回，
+%%   `error` 时返回 `{error, {content_filtered, ...}}`。
 %%
 %% **与 Spring 的一处分歧**：Spring 把错误追加到原 user 消息文本上重发，故错误
 %% 不跨重试累积；这里沿用 validation_turn_filter 的语义——反馈作为新 user 消息
@@ -244,7 +261,8 @@ schema_validation_turn_filter(Schema, MaxRetries) ->
     beamai_filter:filter().
 schema_validation_turn_filter(Schema, MaxRetries, Opts)
   when is_map(Schema), is_integer(MaxRetries), MaxRetries >= 0, is_map(Opts) ->
-    new_validation_filter(<<"schema_validation">>, schema_validator(Schema, Opts), MaxRetries).
+    new_validation_filter(<<"schema_validation">>, schema_validator(Schema, Opts), MaxRetries,
+                          Opts).
 
 %% @private 组装「取文本 → 解 JSON → 过 Schema」的 ValidateFun
 schema_validator(Schema, Opts) ->
@@ -292,10 +310,11 @@ strip_fence(true, Text) ->
     end.
 
 %% @private 构造校验 turn filter（validation / schema_validation 共用）
-new_validation_filter(Name, ValidateFun, MaxRetries) when is_function(ValidateFun, 1) ->
+new_validation_filter(Name, ValidateFun, MaxRetries, Opts) when is_function(ValidateFun, 1) ->
+    OnRefusal = maps:get(on_refusal, Opts, return),
     beamai_filter:new(Name, #{
         around_turn => fun(Req, _FCtx, Next) ->
-            validate_loop(Req, Next, ValidateFun, MaxRetries)
+            validate_loop(Req, Next, ValidateFun, MaxRetries, OnRefusal)
         end
     }).
 
@@ -351,9 +370,39 @@ hold_release_filter(CheckFun) when is_function(CheckFun, 1) ->
 %% 内部
 %%====================================================================
 
-validate_loop(Req, Next, ValidateFun, Retries) ->
+validate_loop(Req, Next, ValidateFun, Retries, OnRefusal) ->
     case Next(Req) of
-        {ok, Response, _TCM, _Iter, Messages} = R ->
+        {ok, Response, _TCM, _Iter, _Messages} = R when is_map(Response) ->
+            case beamai_chat_response:is_refusal(Response) of
+                true -> refusal_outcome(R, Response, OnRefusal);
+                false -> validate_result(R, Req, Next, ValidateFun, Retries, OnRefusal)
+            end;
+        Other ->
+            Other   %% interrupt / error 透传
+    end.
+
+%% @private 拒答：不重试
+refusal_outcome(R, _Response, return) ->
+    R;
+refusal_outcome(_R, Response, error) ->
+    {error, {content_filtered, refusal_detail(Response)}}.
+
+%% @private 拒答错误详情（content_filtered 错误族；与 beamai_llm_error:content_filtered/2 同形）
+refusal_detail(Response) ->
+    Meta = maps:get(metadata, Response, #{}),
+    Kind = case maps:get(guardrail_refusal, Meta, false) of
+        true -> guardrail_refusal;
+        false -> provider_filter
+    end,
+    #{kind => Kind,
+      finish_reason => beamai_chat_response:finish_reason(Response),
+      message => case beamai_chat_response:content(Response) of
+                     C when is_binary(C) -> C;
+                     _ -> maps:get(refusal, Meta, <<>>)
+                 end}.
+
+validate_result({ok, Response, _TCM, _Iter, Messages} = R, Req, Next, ValidateFun, Retries,
+                OnRefusal) ->
             case ValidateFun(Response) of
                 ok ->
                     R;
@@ -369,13 +418,10 @@ validate_loop(Req, Next, ValidateFun, Retries) ->
                     validate_loop(Req#{messages => Messages ++ [Feedback],
                                        load_history => false,
                                        resume => false},
-                                  Next, ValidateFun, Retries - 1);
+                                  Next, ValidateFun, Retries - 1, OnRefusal);
                 {invalid, _Reason} ->
                     R   %% 重试耗尽，原样返回
-            end;
-        Other ->
-            Other   %% interrupt / error 透传
-    end.
+            end.
 
 feedback_text(Reason) when is_binary(Reason) ->
     <<"上一次回答未通过校验：", Reason/binary, "。请修正后重新作答。">>;

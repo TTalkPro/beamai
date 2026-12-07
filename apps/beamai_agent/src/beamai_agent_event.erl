@@ -15,6 +15,7 @@
 
 -export([new/4, emitter/3, sort/1, publish/2, to_telemetry/1,
          telemetry_name/1]).
+-export([async_consumer/1, async_consumer/2]).
 
 -export_type([event_type/0, event/0, consumer/0, emitter/0,
               telemetry_event/0]).
@@ -113,6 +114,67 @@ publish(Event, Consumer) when is_function(Consumer, 1) ->
     publish(Event, [Consumer]);
 publish(Event, Consumers) when is_list(Consumers) ->
     lists:foreach(fun(Consumer) -> run_consumer(Consumer, Event) end, Consumers).
+
+%% @doc Wrap a consumer so it runs in its own process (see async_consumer/2).
+-spec async_consumer(consumer()) -> consumer().
+async_consumer(Consumer) ->
+    async_consumer(Consumer, #{}).
+
+%% @doc Wrap a consumer so it runs asynchronously, in order, in its own process.
+%%
+%% The returned consumer only sends the event to a dedicated worker process,
+%% so a slow sink (HTTP audit log, database) never blocks the agent. Events
+%% from one emitter are delivered in emission order. A crash inside
+%% `Consumer' is logged and the worker keeps going.
+%%
+%% Options:
+%% <ul>
+%% <li>`max_queue' (default 10000): when the worker's mailbox already holds
+%%     this many events, new events are dropped instead of queued.</li>
+%% <li>`on_drop' — `fun((Event) -> any())' called (in the emitting process,
+%%     exceptions caught) for every dropped event.</li>
+%% <li>`owner' (default `self()'): the worker monitors this process; when it
+%%     exits the worker handles the events already queued and then stops.</li>
+%% </ul>
+-spec async_consumer(consumer(), map()) -> consumer().
+async_consumer(Consumer, Opts) when is_function(Consumer, 1), is_map(Opts) ->
+    MaxQueue = maps:get(max_queue, Opts, 10000),
+    OnDrop = maps:get(on_drop, Opts, fun(_) -> ok end),
+    Owner = maps:get(owner, Opts, self()),
+    Worker = spawn(fun() ->
+        MRef = erlang:monitor(process, Owner),
+        async_loop(Consumer, MRef)
+    end),
+    fun(Event) ->
+        case erlang:process_info(Worker, message_queue_len) of
+            {message_queue_len, N} when N >= MaxQueue ->
+                try OnDrop(Event) catch _:_ -> ok end,
+                ok;
+            undefined ->
+                ok;
+            _ ->
+                Worker ! {'$beamai_event', Event},
+                ok
+        end
+    end.
+
+async_loop(Consumer, MRef) ->
+    receive
+        {'$beamai_event', Event} ->
+            _ = run_consumer(Consumer, Event),
+            async_loop(Consumer, MRef);
+        {'DOWN', MRef, process, _, _} ->
+            async_drain(Consumer)
+    end.
+
+async_drain(Consumer) ->
+    receive
+        {'$beamai_event', Event} ->
+            _ = run_consumer(Consumer, Event),
+            async_drain(Consumer)
+    after 0 ->
+        ok
+    end.
 
 %% @doc Adapt a unified event to the `beamai_telemetry' event shape.
 %%

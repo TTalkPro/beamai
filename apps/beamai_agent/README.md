@@ -56,6 +56,8 @@ beamai_agent:resume(State, Decision, Payload)      -> 同上.
 beamai_agent:resume(State, Decision, Payload, Opts)-> 同上（底层入口，Opts 同 run/3）.
 beamai_agent:stream_resume(State, Decision)          -> 同上，续跑那一轮逐 token 推送.
 beamai_agent:stream_resume(State, Decision, Payload) -> 同上.
+beamai_agent:confirm(State, Decisions)       -> 同上（工具确认：resume(State, confirm, #{decisions => D})）.
+beamai_agent:confirm(State, Decisions, Opts) -> 同上.
 beamai_agent:is_interrupted(State)     -> boolean().
 beamai_agent:get_interrupt_info(State) -> Info | undefined.
 
@@ -101,6 +103,21 @@ beamai_agent:set_system_prompt(State, P), add_message(State, Msg), clear_message
     %% 中断工具（命中即暂停，等待 resume）
     interrupt_tools => [#{name => <<"ask_human">>, description => <<"Ask">>, parameters => #{}}],
 
+    %% 直接给工具 spec（加在 plugins 之后）；spec 可标 requires_confirmation => true
+    tools => [#{name => <<"delete_file">>, requires_confirmation => true, handler => fun del/1}],
+
+    %% 工具确认：除了 spec 上的标记，还可按名字或看参数决定（match 抛异常 = 需要确认）
+    confirmation => #{tools => [<<"mcp__fs__write">>],
+                      match => fun(Name, Args, _SpecOrUndefined) -> false end},
+
+    %% 调用上限：总数 / 每工具（缺省 150 / 40，同 Spring AI；infinity = 不设限）
+    max_tool_calls => 150,
+    max_tool_calls_per_tool => 40,
+    %% tell_model（缺省）：超限的调用不执行，合成"已达上限"结果交给模型，循环继续
+    %% error：超限即 run 失败 {error, {tool_call_limit_exceeded, #{tool, limit, calls}}}
+    %%   （总数超限是 {error, {max_tool_calls, Calls}}）
+    tool_call_limit_mode => tell_model,
+
     %% 回调（观察 + 控制；详见「回调类型」）
     callbacks => #{
         on_llm_call    => fun(Messages, Meta) -> ok end,
@@ -110,6 +127,23 @@ beamai_agent:set_system_prompt(State, P), add_message(State, Msg), clear_message
     }
 }).
 ```
+
+运行结果 `Result` 里 `usage` 是最后一次模型调用的用量，`total_usage` 是本次 run 全部模型调用的累计。
+
+### 工具确认（requires_confirmation）
+
+需要确认的工具被模型调用时，**整批一个都不执行**，run 返回 `{interrupt, Info, Agent}`：
+`Info` 的 `interrupt_type` 为 `confirmation`，`pending_tool_calls` 是待确认的调用（`#{id, name, arguments}`），
+`tool_calls` 是整批。逐个给决策后续跑，整批按原序执行：
+
+```erlang
+{interrupt, #{pending_tool_calls := [#{id := Id} | _]}, A1} = beamai_agent:run(A0, <<"清理临时文件"/utf8>>),
+{ok, Result, A2} = beamai_agent:confirm(A1, #{Id => approve}),
+%% 决策：approve | {approve, NewArgs} | reject | {reject, Note}；也可整批 approved / rejected
+%% 少给决策 → {error, {missing_decisions, Ids}}（暂停保留，可再 confirm）
+```
+
+用户不确认、直接开新 run 时，悬空的调用会被补上"已取消"结果（与其他 HITL 中断一致）。
 
 ## 使用示例
 
@@ -356,6 +390,25 @@ K  = beamai_chat_client:add_tools(beamai_chat_client:add_chat_model(beamai_chat_
   一批子 agent(spawn_monitor 全部→gather,整批截止超时,崩溃/超时各记 error),返回按序结果列表。
 - 想"跨 agent 共享知识库",用独立共享 store + 一个检索工具（OpenClaw 范式），而非继承父记忆。
 
+**上下文传播（`context_mode`）**：缺省 `isolated`（上面描述的行为）。`forked` 让子 agent 先看到父会话
+历史的副本再接 task：
+
+```erlang
+Delegate = beamai_agent_delegate:tool(#{
+    name => <<"delegate">>,
+    subagent => fun(_Args, _Ctx) -> #{llm => LLM} end,
+    context_mode => forked,          %% isolated | forked | delegated | fun((ParentMsgs, Args, Ctx) -> Msgs)
+    parent_memory => ParentMem,      %% 非 isolated 时必填：父 agent 的 memory provider
+    parent_window => 10              %% 可选：只取最后 10 条
+}).
+```
+
+- 副本按调用方 context 的 `conversation_id` 从 `parent_memory` 读，只留 user 与有文字的 assistant 消息
+  （父会话此刻停在未答的委派调用上，工具调用 / 结果不带过去）；子 agent 的消息不写回父会话。
+- `delegated` 目前与 `forked` 相同：直接写父会话会拆散父会话里"工具调用 / 工具结果"的配对。
+- 自定义 fun 拿到父会话原始历史，返回子 agent 的初始消息。
+- subagent 配置里显式给了 `memory` 时以它为准。
+
 ### 异步管理（子 agent 管理器）
 
 所有委派统一经 `beamai_subagent_manager`(常驻 gen_server,受监督;库式调用时懒启动)。
@@ -393,6 +446,20 @@ Fanout = beamai_agent_delegate:fanout_tool(#{
 Results = beamai_agent_delegate:run_many(
     [{#{llm => LLM}, <<"task A">>}, {#{llm => LLM}, <<"task B">>}], 60000).
 %% => [{ok, <<"...">>}, {ok, <<"...">>}]
+```
+
+## 事件消费者（event_consumers）
+
+`event_consumers => [fun((Event) -> any())]` 同步收到统一事件（`beamai_agent_event`），崩溃只记日志。
+慢的消费者（写数据库、发 HTTP）用 `beamai_agent_event:async_consumer/1,2` 包一层：事件交给专用进程按序处理，
+不阻塞 agent。
+
+```erlang
+Audit = beamai_agent_event:async_consumer(fun(E) -> audit_log:write(E) end,
+                                          #{max_queue => 10000,   %% 积压超过即丢弃新事件
+                                            on_drop => fun(_E) -> counter:inc(dropped) end}),
+{ok, A} = beamai_agent:new(#{llm => LLM, event_consumers => [Audit]}).
+%% worker 监控 owner（缺省为调用 async_consumer 的进程），owner 退出后处理完积压再退出
 ```
 
 ## 回调类型

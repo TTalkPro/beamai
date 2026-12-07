@@ -57,6 +57,14 @@
     %% 与 max_tool_iterations 正交：后者限"来回几轮"，前者限"总共调了多少次工具"
     %% ——一轮可以并发调 20 个工具，迭代上限拦不住。
     max_tool_calls => pos_integer() | infinity,
+    %% 每个工具在本轮 run 内的调用上限，缺省 infinity（Spring AI 2.1 缺省 40）
+    max_tool_calls_per_tool => pos_integer() | infinity,
+    %% 触限怎么办：error（缺省，run 返回错误）| tell_model（超限的调用不执行，
+    %% 合成"已达上限"结果交给模型，循环继续）
+    tool_call_limit_mode => error | tell_model,
+    %% 工具确认策略（tool spec 的 requires_confirmation 之外）：
+    %% #{tools => [Name], match => fun((Name, Args, Spec | undefined) -> boolean())}
+    confirmation => map(),
     parallel_tools := boolean(),    %% 一轮多个 tool_call 是否并发执行
     interrupt_tools := [map()],     %% 中断 tool 定义列表
     on_env_error => proceed | pause, %% 环境类工具失败策略（缺省 proceed）
@@ -84,13 +92,15 @@
     messages := [map()],                %% 本轮起始的完整消息序列
     context := beamai_context:t(),      %% 贯穿全链的共享上下文
     iteration := non_neg_integer(),     %% 已用迭代数（跨中断累计）
-    tool_calls_made := [map()]          %% 至此已发生的 tool 调用记录
+    tool_calls_made := [map()],         %% 至此已发生的 tool 调用记录
+    usage => map()                      %% 至此累计的 token 用量（逐轮相加）
 }.
 -type step_response() :: #{
     status := continue | final | interrupt | error,
     messages => [map()],
     context := beamai_context:t(),
     tool_calls_made => [map()],
+    usage => map(),                     %% 至此累计的 token 用量
     response => map(),                  %% status=final
     type => atom(),                     %% status=interrupt
     interrupt_context => map(),         %% status=interrupt
@@ -231,8 +241,9 @@ iterate(Opts, Next, N, #{tool_calls_made := ToolCallsMade} = StepReq0) ->
 %% @private 按 step 响应的 status 分派
 dispatch_step(_Opts, _Next, _N, #{status := final, response := Response,
                                   messages := Messages,
-                                  tool_calls_made := ToolCallsMade}) ->
-    {ok, Response, ToolCallsMade, compute_iterations(ToolCallsMade), Messages};
+                                  tool_calls_made := ToolCallsMade} = Resp) ->
+    {ok, with_total_usage(Response, maps:get(usage, Resp, undefined)),
+     ToolCallsMade, compute_iterations(ToolCallsMade), Messages};
 dispatch_step(Opts, Next, N, #{status := continue} = Resp) ->
     iterate(Opts, Next, N - 1, next_step_req(Resp));
 dispatch_step(_Opts, _Next, _N, #{status := interrupt, type := Type,
@@ -246,19 +257,26 @@ dispatch_step(_Opts, _Next, _N, Other) ->
 
 %% @private 由 step 响应组装下一轮请求（只取契约字段，filter 加的键不穿线）
 next_step_req(#{messages := Messages, context := Ctx,
-                tool_calls_made := ToolCallsMade}) ->
-    #{messages => Messages, context => Ctx, iteration => 0,
-      tool_calls_made => ToolCallsMade}.
+                tool_calls_made := ToolCallsMade} = Resp) ->
+    Req = #{messages => Messages, context => Ctx, iteration => 0,
+            tool_calls_made => ToolCallsMade},
+    case maps:find(usage, Resp) of
+        {ok, U} when is_map(U) -> Req#{usage => U};
+        _ -> Req
+    end.
 
 %% @private 已发生的工具调用数是否已达上限
 %%
 %% 在开新一轮之前判：本批已经执行完的调用不回滚（也无从回滚——副作用已经发生），
 %% 所以实际执行数可能略微越过上限，就像 max_tool_iterations 一样是"不再往下走"
 %% 而非"事后撤销"。
+%%
+%% tell_model 模式下总数上限改在批内处理（超限的调用合成结果交模型），这里不拦。
 over_tool_call_limit(Opts, ToolCallsMade) ->
-    case maps:get(max_tool_calls, Opts, infinity) of
-        infinity -> false;
-        Max when is_integer(Max) -> length(ToolCallsMade) >= Max
+    case {maps:get(tool_call_limit_mode, Opts, tell_model), maps:get(max_tool_calls, Opts, infinity)} of
+        {tell_model, _} -> false;
+        {_, infinity} -> false;
+        {_, Max} when is_integer(Max) -> length(ToolCallsMade) >= Max
     end.
 
 %%====================================================================
@@ -292,15 +310,18 @@ step(Opts, #{messages := Messages, context := Ctx,
                          tool_call_count => length(beamai_chat_response:tool_calls(Response))},
                        #{message_id => MsgId}),
             Messages1 = record_assistant(Opts, Response, Messages, MsgId),
+            Usage = add_usage(maps:get(usage, StepReq, undefined),
+                              beamai_chat_response:usage(Response)),
             StepReq1 = StepReq#{messages => Messages1, context => ChatCtx},
-            case beamai_chat_response:has_tool_calls(Response) of
+            Result = case beamai_chat_response:has_tool_calls(Response) of
                 true ->
                     handle_tool_calls(beamai_chat_response:tool_calls(Response),
                                       Opts, StepReq1);
                 false ->
                     #{status => final, response => Response, messages => Messages1,
                       context => ChatCtx, tool_calls_made => ToolCallsMade}
-            end;
+            end,
+            Result#{usage => Usage};
         {error, Reason} ->
             %% 出错也要闭合这条消息（Message=undefined），start/end 恒成对
             emit_message_end(Opts, MsgId, undefined),
@@ -400,12 +421,15 @@ handle_tool_calls(TCs, Opts, StepReq) ->
         {interrupt, Type, Reason, InterruptedTC, SafeCalls, SkippedCalls} ->
             handle_interrupt(Type, Reason, InterruptedTC, SafeCalls, SkippedCalls,
                              Opts, StepReq);
+        {confirm, Pending} ->
+            handle_confirmation(Pending, TCs, StepReq);
         no ->
             execute_and_continue(TCs, Opts, StepReq)
     end.
 
-%% @private 统一中断检测：先查中断 tool（LLM 显式请求人类介入），
-%% 再查 on_tool_call 回调（宿主侧策略拦截）；返回首个命中。
+%% @private 统一中断检测：先查中断 tool（LLM 显式请求人类介入），再查工具确认
+%% （requires_confirmation，整批暂停 → {confirm, Pending}），最后查 on_tool_call
+%% 回调（宿主侧策略拦截）；返回首个命中。
 %% find_interrupt_tool 匹配 #{interrupt_tools := _}，Opts 自身即满足。
 %%
 %% 返回 {interrupt, Type, Reason, InterruptedTC, SafeCalls, SkippedCalls}：
@@ -417,13 +441,77 @@ find_first_interrupt(TCs, Opts) ->
             {interrupt, tool_request, extract_interrupt_reason(InterruptTC),
              InterruptTC, OtherCalls, []};
         no ->
-            case classify_tool_calls(TCs, Opts) of
-                {interrupt, Reason, [Flagged | MoreFlagged], SafeCalls} ->
-                    {interrupt, callback, Reason, Flagged, SafeCalls, MoreFlagged};
-                ok ->
-                    no
+            case pending_confirmations(TCs, Opts) of
+                [] -> classify_gate(TCs, Opts);
+                Pending -> {confirm, Pending}
             end
     end.
+
+%% @private on_tool_call 门（宿主侧策略拦截）
+classify_gate(TCs, Opts) ->
+    case classify_tool_calls(TCs, Opts) of
+        {interrupt, Reason, [Flagged | MoreFlagged], SafeCalls} ->
+            {interrupt, callback, Reason, Flagged, SafeCalls, MoreFlagged};
+        ok ->
+            no
+    end.
+
+%%====================================================================
+%% 内部函数 - 工具确认（requires_confirmation）
+%%====================================================================
+
+%% @private 本批中需要应用确认的调用（保持原序）
+%%
+%% 判据（任一成立）：tool spec 标了 requires_confirmation；名字在 confirmation.tools
+%% 里（MCP 等没有元数据可标的工具）；confirmation.match(Name, Args, Spec) 返回 true
+%% （看参数决定，如只确认删除操作）。match 抛异常按"需要确认"处理——宁可多问一次。
+pending_confirmations(TCs, #{chat_client := ChatClient} = Opts) ->
+    Conf = maps:get(confirmation, Opts, #{}),
+    Registry = beamai_chat_client:tools(ChatClient),
+    [TC || TC <- TCs, confirmation_required(TC, Registry, Conf)].
+
+confirmation_required(TC, Registry, Conf) ->
+    {_Id, Name, Args} = beamai_tool:parse_tool_call(TC),
+    Spec = case beamai_tool_registry:resolve(Registry, Name) of
+        {ok, S} -> S;
+        error -> undefined
+    end,
+    (Spec =/= undefined andalso beamai_tool:requires_confirmation(Spec))
+        orelse lists:member(Name, maps:get(tools, Conf, []))
+        orelse match_confirmation(maps:get(match, Conf, undefined), Name, Args, Spec).
+
+match_confirmation(Fun, Name, Args, Spec) when is_function(Fun, 3) ->
+    try Fun(Name, Args, Spec) =:= true
+    catch Class:Reason ->
+        logger:warning("beamai_agent_tool_loop: confirmation match crashed (~p:~p), "
+                       "requiring confirmation for ~ts", [Class, Reason, Name]),
+        true
+    end;
+match_confirmation(_, _Name, _Args, _Spec) ->
+    false.
+
+%% @private 需要确认：本批**一个都不执行**，带全部待确认调用暂停
+%%
+%% 与 on_tool_call 门的区别：门是"首个被拦的中断、同批安全的先跑"，确认是"整批
+%% 先停、逐个决策"——一批里有删除文件的调用时，同批其它调用也不该在人看到之前
+%% 跑掉。暂停期间循环不持有任何状态：续跑所需的一切（完整消息、整批调用、已用
+%% 迭代、state 槽）都在中断上下文里。
+handle_confirmation(Pending, TCs, #{messages := Messages, context := Ctx, iteration := Used,
+                                    tool_calls_made := ToolCallsMade}) ->
+    Context = #{
+        phase => confirmation,
+        reason => confirmation_required,
+        iteration => Used,
+        tool_calls_made => ToolCallsMade,
+        interrupted_tool_call => hd(Pending),
+        completed_tool_results => [],
+        messages => Messages,
+        state => beamai_context:get_state(Ctx),
+        pending_tool_calls => Pending,
+        batch_tool_calls => TCs
+    },
+    #{status => interrupt, type => confirmation, interrupt_context => Context,
+      context => Ctx, messages => Messages, tool_calls_made => ToolCallsMade}.
 
 %% @private 统一中断处理（两类中断同语义）
 %%
@@ -473,18 +561,37 @@ skipped_result(TC) ->
 %% 批次结果尚未持久化/交模型，携带在中断上下文的 batch_messages 里，resume 时按
 %% 决策重跑失败调用或原样放行（见 beamai_agent:resume）。其余情形正常续跑
 %% （语义/瞬态/策略类结果照旧 errors-are-data 交模型）。
-execute_and_continue(TCs, Opts, #{messages := Messages, context := Ctx,
-                                  iteration := Used,
-                                  tool_calls_made := ToolCallsMade}) ->
+execute_and_continue(AllTCs, Opts, #{messages := Messages, context := Ctx,
+                                     tool_calls_made := ToolCallsMade} = StepReq) ->
+    case apply_limits(AllTCs, ToolCallsMade, Opts) of
+        {error, Reason} ->
+            #{status => error, reason => Reason, context => Ctx,
+              messages => Messages, tool_calls_made => ToolCallsMade};
+        {ok, TCs, Limited} ->
+            run_batch(TCs, Limited, AllTCs, Opts, StepReq)
+    end.
+
+%% @private 执行本批（TCs 为放行的调用；Limited 为超限、合成结果的调用）
+run_batch(TCs, Limited, AllTCs, Opts, #{messages := Messages, context := Ctx,
+                                        iteration := Used,
+                                        tool_calls_made := ToolCallsMade}) ->
     #{chat_client := ChatClient, tool_calling_manager := TCM} = Opts,
     Parallel = maps:get(parallel_tools, Opts, true),
     emit_tool_started(Opts, TCs),
-    #{messages := ToolResults, records := NewToolCalls, context := NewCtx} =
-        beamai_tool_calling_manager:execute_tool_calls(TCM, ChatClient, TCs, #{
-            context => Ctx,
-            parallel => Parallel,
-            on_result => tool_result_cb(Opts)
-        }),
+    #{messages := ExecResults, records := NewToolCalls, context := NewCtx} =
+        case TCs of
+            [] -> #{messages => [], records => [], context => Ctx};
+            _ ->
+                beamai_tool_calling_manager:execute_tool_calls(TCM, ChatClient, TCs, #{
+                    context => Ctx,
+                    parallel => Parallel,
+                    on_result => tool_result_cb(Opts)
+                })
+        end,
+    ToolResults = case Limited of
+        [] -> ExecResults;
+        _ -> order_results(AllTCs, ExecResults ++ [limit_result(L) || L <- Limited])
+    end,
     ok = emit_state_change(Opts, Ctx, NewCtx),
     case env_pause(Opts, TCs, NewToolCalls) of
         {pause, FailedCalls} ->
@@ -499,12 +606,109 @@ execute_and_continue(TCs, Opts, #{messages := Messages, context := Ctx,
             %% 穿线折叠后的 context：本轮工具写下的 state 槽下一轮工具/ filter 可见
             Messages1 = Messages ++ ToolResults,
             AllCalls = ToolCallsMade ++ NewToolCalls,
-            case return_direct(Opts, TCs, NewToolCalls) of
+            case Limited =:= [] andalso return_direct(Opts, TCs, NewToolCalls) of
                 true -> finish_direct(Opts, Messages1, ToolResults, NewCtx, AllCalls);
                 false -> #{status => continue, messages => Messages1,
                            context => NewCtx, tool_calls_made => AllCalls}
             end
     end.
+
+%%====================================================================
+%% 内部函数 - 工具调用限额
+%%====================================================================
+
+%% @private 按限额切分本批：{ok, 放行, 超限} | {error, Reason}
+%%
+%% 按工具：本轮 run 内该工具的调用数（已发生 + 本批靠前的）超过
+%% max_tool_calls_per_tool 即超限。总数：tell_model 模式下批内同样按总数切；
+%% error 模式沿用 iterate 的开轮前检查（形状不变：{max_tool_calls, Calls}）。
+%%
+%% error 模式下按工具超限 → `{error, {tool_call_limit_exceeded, #{tool, limit, calls}}}'；
+%% tell_model 模式下超限的调用不执行，合成"已达上限"结果交模型。
+apply_limits(TCs, ToolCallsMade, Opts) ->
+    PerTool = maps:get(max_tool_calls_per_tool, Opts, infinity),
+    Total = maps:get(max_tool_calls, Opts, infinity),
+    Mode = maps:get(tool_call_limit_mode, Opts, tell_model),
+    case PerTool =:= infinity andalso (Mode =:= error orelse Total =:= infinity) of
+        true ->
+            {ok, TCs, []};
+        false ->
+            Counts0 = lists:foldl(fun(#{name := N}, Acc) -> maps:update_with(N, fun(C) -> C + 1 end, 1, Acc);
+                                     (_, Acc) -> Acc
+                                  end, #{}, ToolCallsMade),
+            {Exec, Limited, _, _} = lists:foldl(
+                fun(TC, {E, L, Counts, Made}) ->
+                    {_Id, Name, _Args} = beamai_tool:parse_tool_call(TC),
+                    C = maps:get(Name, Counts, 0) + 1,
+                    if
+                        PerTool =/= infinity, C > PerTool ->
+                            {E, [{TC, Name, PerTool, per_tool} | L], Counts, Made};
+                        Mode =:= tell_model, Total =/= infinity, Made + 1 > Total ->
+                            {E, [{TC, Name, Total, total} | L], Counts, Made};
+                        true ->
+                            {[TC | E], L, Counts#{Name => C}, Made + 1}
+                    end
+                end, {[], [], Counts0, length(ToolCallsMade)}, TCs),
+            case {Mode, lists:reverse(Limited)} of
+                {_, []} ->
+                    {ok, lists:reverse(Exec), []};
+                {tell_model, Lim} ->
+                    {ok, lists:reverse(Exec), Lim};
+                {_, [{_TC, Name, Limit, _Kind} | _]} ->
+                    {error, {tool_call_limit_exceeded,
+                             #{tool => Name, limit => Limit, calls => ToolCallsMade}}}
+            end
+    end.
+
+%% @private 超限调用的合成结果（tell_model）
+limit_result({TC, Name, Limit, Kind}) ->
+    {Id, _Name, _Args} = beamai_tool:parse_tool_call(TC),
+    Scope = case Kind of
+        per_tool -> <<"for tool ", Name/binary>>;
+        total -> <<"for all tools">>
+    end,
+    #{role => tool, tool_call_id => Id, name => Name,
+      content => beamai_tool:encode_result(
+          #{error => #{type => tool_call_limit_exceeded,
+                       limit => Limit,
+                       message => <<"Tool call limit reached ", Scope/binary, " (",
+                                    (integer_to_binary(Limit))/binary,
+                                    " calls this turn). This call was not executed. Do not "
+                                    "call it again; answer with the information you already "
+                                    "have.">>}})}.
+
+%% @private 按原始调用顺序排列工具结果（tool_call_id 关联）
+order_results(TCs, Results) ->
+    ById = maps:from_list([{maps:get(tool_call_id, R), R} || R <- Results,
+                                                              maps:is_key(tool_call_id, R)]),
+    [maps:get(Id, ById) || TC <- TCs,
+                           {Id, _, _} <- [beamai_tool:parse_tool_call(TC)],
+                           maps:is_key(Id, ById)].
+
+%%====================================================================
+%% 内部函数 - token 用量累加
+%%====================================================================
+
+%% @private 累加一轮的 usage（缺字段按 0）
+add_usage(undefined, U) ->
+    add_usage(#{input_tokens => 0, output_tokens => 0, total_tokens => 0}, U);
+add_usage(Acc, U) when is_map(U) ->
+    maps:map(fun(K, V) -> V + usage_int(maps:get(K, U, 0)) end, Acc).
+
+usage_int(N) when is_integer(N) -> N;
+usage_int(_) -> 0.
+
+%% @private 把累计用量挂到最终响应的 metadata.total_usage
+with_total_usage(Response, undefined) ->
+    Response;
+with_total_usage(Response, Usage) when is_map(Response) ->
+    Meta = case maps:get(metadata, Response, #{}) of
+        M when is_map(M) -> M;
+        _ -> #{}
+    end,
+    Response#{metadata => Meta#{total_usage => Usage}};
+with_total_usage(Response, _Usage) ->
+    Response.
 
 %% @private 整批是否直返（对标 Spring AI ToolExecutionResult.returnDirect）
 %%

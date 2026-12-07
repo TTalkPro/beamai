@@ -17,6 +17,24 @@
 %%% `result_ttl`（缺省 1 小时）自动回收；result/kill/restart 只认本会话的子 agent。
 %%% 子 agent 默认隔离：`memory => false` + fresh conversation_id(subagent 配置可覆盖)。
 %%%
+%%% == 上下文传播（context_mode，对标 Spring AI Agent 的 isolated / forked / delegated）==
+%%%
+%%%  - `isolated'（缺省）：子 agent 从空历史起步，只看到 seed + context + task。
+%%%  - `forked'：子 agent 先看到父会话历史的**副本**（从 `parent_memory' 按调用方
+%%%    context 的 conversation_id 读出），再接 task。副本只保留 user 与 assistant 的
+%%%    文字消息（去掉 system、工具调用与工具结果：父会话此刻正停在一个未答的工具
+%%%    调用上，原样带过去会成为悬空调用）；`parent_window => N' 只取最后 N 条。
+%%%    子 agent 自己的消息不写回父会话。
+%%%  - `delegated'：当前与 forked 相同。Spring 的 delegated 让子 agent 直接读写父
+%%%    会话；但在 agent-as-tool 里父会话正处于"工具调用已发、结果未回"，此时插入
+%%%    子 agent 的消息会拆散调用 / 结果配对。请求与最终答案本来就以工具参数 / 工具
+%%%    结果的形式回到父会话，所以这里不做直接写入。
+%%%  - `fun((ParentMsgs, Args, Ctx) -> Msgs)'：自定义——拿到父会话原始历史，返回给
+%%%    子 agent 的初始消息。
+%%%
+%%% 非 isolated 模式必须配 `parent_memory'（父 agent 的记忆 provider，`{Mod, Ref}'）。
+%%% subagent 配置里显式给了 memory（非 false / none）时以它为准，不注入副本。
+%%%
 %%% @end
 %%%-------------------------------------------------------------------
 -module(beamai_agent_delegate).
@@ -31,6 +49,11 @@
     seed => fun((map(), beamai_context:t()) -> binary()),
     result => fun((map()) -> binary()),
     timeout => timeout(),
+    %% 子 agent 能看到多少父会话上下文（缺省 isolated）
+    context_mode => isolated | forked | delegated
+                  | fun(([map()], map(), beamai_context:t()) -> [map()]),
+    parent_memory => beamai_memory_provider:provider(),
+    parent_window => pos_integer() | all,
     %% management_tools：完成的子 agent 条目多久后自动回收（缺省 1 小时）
     result_ttl => infinity | pos_integer()
 }.
@@ -58,7 +81,7 @@ tool(Config) ->
                          description => <<"Relevant background for the subtask.">>}
         },
         handler => fun(Args, Ctx) ->
-            SubConfig = ensure_isolated(SubagentFn(Args, Ctx)),
+            SubConfig = SubagentFn(Args, Ctx),
             Prompt = compose([SeedFn(Args, Ctx), arg(Args, <<"context">>)], arg(Args, <<"task">>)),
             sync_run(SubConfig, Prompt, ResultFn, Timeout, owner(Ctx))
         end
@@ -84,7 +107,7 @@ fanout_tool(Config) ->
                               message => <<"tasks must be a non-empty array of strings">>}};
                 Tasks ->
                     Shared = [SeedFn(Args, Ctx), arg(Args, <<"context">>)],
-                    Jobs = [{ensure_isolated(SubagentFn(Args#{<<"task">> => T}, Ctx)),
+                    Jobs = [{SubagentFn(Args#{<<"task">> => T}, Ctx),
                              compose(Shared, T)} || T <- Tasks],
                     Results = run_many(Jobs, Timeout, ResultFn),
                     fanout_outcome(Tasks, Results)
@@ -118,7 +141,7 @@ run_many(Jobs, Timeout, ResultFn) ->
 %% @doc 返回一组管理工具：spawn/list/result/kill/restart。按 conversation_id 归属隔离。
 -spec management_tools(config()) -> [map()].
 management_tools(Config) ->
-    SubagentFn = maps:get(subagent, Config),
+    SubagentFn = sub_config_fn(Config),
     SeedFn = maps:get(seed, Config, fun(_A, _C) -> <<>> end),
     ResultFn = maps:get(result, Config, fun(#{content := C}) when is_binary(C) -> C; (_) -> <<>> end),
     Ttl = maps:get(result_ttl, Config, ?DEFAULT_RESULT_TTL),
@@ -131,7 +154,7 @@ management_tools(Config) ->
                        context => #{type => string, description => <<"Background.">>}},
        handler => fun(Args, Ctx) ->
            _ = beamai_subagent_manager:ensure_started(),
-           SubConfig = ensure_isolated(SubagentFn(Args, Ctx)),
+           SubConfig = SubagentFn(Args, Ctx),
            Prompt = compose([SeedFn(Args, Ctx), arg(Args, <<"context">>)], arg(Args, <<"task">>)),
            {ok, Id} = beamai_subagent_manager:spawn(
                #{subagent => SubConfig, prompt => Prompt, result => ResultFn,
@@ -182,7 +205,7 @@ management_tools(Config) ->
 %%====================================================================
 
 unpack(Config) ->
-    {maps:get(subagent, Config),
+    {sub_config_fn(Config),
      maps:get(seed, Config, fun(_A, _C) -> <<>> end),
      maps:get(result, Config, fun(#{content := C}) when is_binary(C) -> C; (_) -> <<>> end),
      maps:get(timeout, Config, ?DEFAULT_TIMEOUT)}.
@@ -212,6 +235,70 @@ collect_one(Id, End) ->
     end,
     _ = beamai_subagent_manager:drop(Id),
     Outcome.
+
+%% @private 子 agent 配置构造器：隔离默认值 + 按 context_mode 注入父会话副本
+sub_config_fn(Config) ->
+    SubagentFn = maps:get(subagent, Config),
+    Mode = maps:get(context_mode, Config, isolated),
+    ok = check_context_mode(Mode, Config),
+    fun(Args, Ctx) ->
+        Cfg = ensure_isolated(SubagentFn(Args, Ctx)),
+        case Mode of
+            isolated -> Cfg;
+            _ -> with_parent_context(Cfg, Mode, Config, Args, Ctx)
+        end
+    end.
+
+check_context_mode(isolated, _Config) ->
+    ok;
+check_context_mode(Mode, Config) when Mode =:= forked; Mode =:= delegated;
+                                      is_function(Mode, 3) ->
+    case maps:get(parent_memory, Config, undefined) of
+        {M, _} when is_atom(M) -> ok;
+        _ -> error({badarg, {context_mode_requires_parent_memory, mode_name(Mode)}})
+    end;
+check_context_mode(Mode, _Config) ->
+    error({badarg, {invalid_context_mode, Mode}}).
+
+mode_name(F) when is_function(F) -> custom;
+mode_name(M) -> M.
+
+%% @private 子 agent 没自带记忆时，用父会话历史副本作只读种子记忆
+with_parent_context(#{memory := Mem} = Cfg, Mode, Config, Args, Ctx)
+  when Mem =:= false; Mem =:= none ->
+    Parent = parent_history(maps:get(parent_memory, Config), owner(Ctx)),
+    Seed = case Mode of
+        F when is_function(F, 3) -> F(Parent, Args, Ctx);
+        _ -> window(forkable(Parent), maps:get(parent_window, Config, all))
+    end,
+    case Seed of
+        [] -> Cfg;
+        _ -> Cfg#{memory => beamai_agent_seed_memory:new(Seed)}
+    end;
+with_parent_context(Cfg, _Mode, _Config, _Args, _Ctx) ->
+    Cfg.
+
+parent_history(_Provider, undefined) -> [];
+parent_history(Provider, ConvId) ->
+    try beamai_memory_provider:history(Provider, ConvId)
+    catch Class:Reason ->
+        logger:warning("beamai_agent_delegate: reading parent history failed ~p:~0p",
+                       [Class, Reason]),
+        []
+    end.
+
+%% @private 只留 user / assistant 文字消息（工具调用去掉，无文字的 assistant 丢弃）
+forkable(Msgs) ->
+    lists:filtermap(fun
+        (#{role := user} = M) -> {true, M};
+        (#{role := assistant, content := C} = M) when is_binary(C), C =/= <<>> ->
+            {true, maps:without([tool_calls], M)};
+        (_) -> false
+    end, Msgs).
+
+window(Msgs, all) -> Msgs;
+window(Msgs, N) when is_integer(N), N > 0 ->
+    lists:nthtail(max(0, length(Msgs) - N), Msgs).
 
 %% @private 强制隔离默认值（caller 可覆盖）
 ensure_isolated(Cfg) ->

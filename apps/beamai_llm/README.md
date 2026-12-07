@@ -52,6 +52,7 @@
 | 阿里云百炼 | `beamai_decision_provider_dashscope` | token-plan.cn-beijing.maas.aliyuncs.com / decision-model-preview | 工作空间 Key 用 `workspace_base_url/1` 生成 base_url |
 | 通用 System One | `beamai_decision_provider_systemone` | 无（`base_url` / `model` 必填） | LiteGate 网关、本地 Laya / vLLM 等兼容服务，api_key 可选 |
 | Mock（测试） | `beamai_decision_provider_mock` | mock-decision | 确定性回答，`answers` 可逐题覆盖 |
+| 聊天模型兜底 | `beamai_decision_provider_chat` | 无（`chat_model` 必填） | 任意聊天模型自报概率，**未校准**，只用于排序 / 粗阈值 |
 
 ## 分层：provider 声明底层信息，chat_model 干重活
 
@@ -123,7 +124,10 @@ provider 的**非 chat 扩展 API**（deepseek FIM、zhipu 异步）也保留各
 - **beamai_decision** - 结构化决策门面（decide / classify / judge / rate、题目构造与回答访问）
 - **beamai_decision_provider_behaviour** - 决策 Provider 行为定义
 - **beamai_decision_common** - System One 请求构建 / 响应解析 / HTTP 调用
-- **beamai_decision_provider_typesafe / dashscope / systemone / mock** - 各 Provider
+- **beamai_decision_provider_typesafe / dashscope / systemone / mock / chat** - 各 Provider
+- **beamai_decision_uses** - `rerank/4`（一次调用给全部文档打分重排）、`filter/4`（相关 / 注入 / 矛盾筛查）
+- **beamai_decision_tool_index** - 决策模型版 `beamai_tool_index`（一道 choice 题选工具，可答"都不能"）
+- **beamai_decision_judge** - 多条准则各带阈值、一次调用评审；`self_refine_filter/2,3` 不过关带反馈重答
 
 ### 重排序
 
@@ -141,7 +145,9 @@ provider 的**非 chat 扩展 API**（deepseek FIM、zhipu 异步）也保留各
 
 ### 错误处理
 
-- **beamai_llm_error** - 统一错误结构。把各 Provider/HTTP 层杂乱的错误（`{http_error, ...}` / `{api_error, ...}` / `{request_failed, ...}` 等）归一化为带类型/状态码/是否可重试/建议退避的结构化 map
+- **beamai_llm_error** - 统一错误结构。把各 Provider/HTTP 层杂乱的错误（`{http_error, ...}` / `{api_error, ...}` / `{request_failed, ...}` 等）归一化为带类型/状态码/是否可重试/建议退避的结构化 map。
+  拒答错误族 `{content_filtered, #{kind => guardrail_refusal | provider_filter, ...}}`（类型 `content_filtered`，
+  不可重试）：`content_filtered/2`、`is_content_filtered/1`、`content_filter_kind/1`
 
 > **注意**: 核心响应数据结构 `beamai_chat_response` 位于 `beamai_core`，提供统一的类型定义和访问器。
 
@@ -570,6 +576,41 @@ beamai_decision:probabilities(Resp, severity),         %% #{<<"0">> => 0.01, ...
   选项内部用 ASCII 的 `i1..iN` 编号，不依赖模型回显中文意图名
 - `state` 可给 map，携带 `previous_message_kind` 之类的上下文字段供题干引用
 - 题目形状在发请求前校验（`{error, {invalid_question, Id, Reason}}`），重试策略与对话层相同
+
+题目也可以给 `[{Id, Question}]` 列表：回答按题序返回（`ordered_answers/1`）。单题可以被拒答
+（`#{type := refused, reason}`，`is_refused/2`），其它题照常。更多访问器：
+
+```erlang
+{ok, Resp} = beamai_decision:decide(Config, Text, [{escalate, Q1}, {department, Q2}, {severity, Q3}]),
+[{<<"escalate">>, _}, {<<"department">>, _}, {<<"severity">>, _}] = beamai_decision:ordered_answers(Resp),
+true = beamai_decision:is_yes(Resp, escalate),                 %% P(是) >= 0.5；is_yes/3 自定阈值
+[{<<"billing">>, 0.9}, {<<"tech">>, 0.1}] = beamai_decision:ranked_options(Resp, department),
+%% score 题：做决定用 nearest_level（最可能的一级）；expected_level / rounded_level 是期望值
+%% 概率 0.5 / 0 / 0.5 时期望值是中间那级，而中间那级概率为 0
+Level = beamai_decision:nearest_level(Resp, severity).
+```
+
+没有专用决策 API 时可用聊天模型兜底（模型自报概率，未校准；响应 `metadata.calibrated = false`）：
+
+```erlang
+Config = beamai_decision:create(chat, #{chat_model => llm_client:create(openai, #{...}),
+                                        chat_opts => #{temperature => 0}}).
+```
+
+内置用法（都是一次决策调用答完全部文档 / 准则）：
+
+```erlang
+{ok, [{Doc, P} | _]} = beamai_decision_uses:rerank(Config, Query, Docs, #{top_k => 5}),
+{ok, Kept, Dropped} = beamai_decision_uses:filter(Config, Query, Docs,
+                                                  #{checks => [relevance, injection, contradiction]}),
+Index = beamai_tool_index:new(beamai_decision_tool_index, Tools, #{decision => Config}),
+Judge = beamai_decision_judge:new(Config, [
+    {grounded, yes_no, <<"Is every claim supported by the sources?">>, 0.7},
+    {helpful, score, <<"How helpful is it?">>, [<<"no">>, <<"partly">>, <<"yes">>], 2}]),
+{ok, #{pass := Pass, failed := Failed}} = beamai_decision_judge:evaluate(Judge, Answer),
+%% 挂到 agent：最终答案不过评审就带反馈重答，最多 2 次
+Filter = beamai_decision_judge:self_refine_filter(Judge, 2).
+```
 
 ### Anthropic Prompt 缓存（cache_control）
 

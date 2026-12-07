@@ -63,10 +63,12 @@
 %% 回答访问
 -export([answers/1, answer/2, choice/2, confidence/2, probability/2, score/2,
          probabilities/2, legend/2]).
+-export([ordered_answers/1, is_refused/2, is_yes/2, is_yes/3, ranked_options/2,
+         nearest_level/2, expected_level/2, rounded_level/2]).
 
 -export_type([config/0, provider/0, question/0, questions/0, answer/0, response/0]).
 
--type provider() :: typesafe | dashscope | systemone | mock | {custom, module()}.
+-type provider() :: typesafe | dashscope | systemone | mock | chat | {custom, module()}.
 -type question() :: beamai_decision_provider_behaviour:question().
 -type questions() :: beamai_decision_provider_behaviour:questions().
 -type answer() :: beamai_decision_provider_behaviour:answer().
@@ -110,6 +112,7 @@ provider_module(typesafe) -> beamai_decision_provider_typesafe;
 provider_module(dashscope) -> beamai_decision_provider_dashscope;
 provider_module(systemone) -> beamai_decision_provider_systemone;
 provider_module(mock) -> beamai_decision_provider_mock;
+provider_module(chat) -> beamai_decision_provider_chat;
 provider_module({custom, Module}) -> Module.
 
 %%====================================================================
@@ -130,25 +133,57 @@ decide(Config, State, Questions) ->
 %%   extra                         - 合入请求体顶层的附加字段（provider 特有参数）
 %%   max_retries / retry_delay / on_retry - 重试策略（同 beamai_chat_model）
 -spec decide(config(), binary() | map(), questions(), map()) -> {ok, response()} | {error, term()}.
+decide(Config, State, Questions, Opts) when is_list(Questions) ->
+    %% 列表形式：保序（Spring AI 2.1：回答按题序返回）
+    case ordered_ids(Questions) of
+        {ok, Ids} ->
+            decide_ordered(Config, State, maps:from_list(Questions), Ids, Opts);
+        {error, _} = Err ->
+            Err
+    end;
 decide(Config, State, Questions, Opts) when is_map(Questions) ->
+    decide_ordered(Config, State, Questions,
+                   lists:sort([to_bin(K) || K <- maps:keys(Questions)]), Opts);
+decide(_Config, _State, _Questions, _Opts) ->
+    {error, {invalid_questions, not_a_map}}.
+
+%% @private 校验后带题序发请求，响应补上 order
+decide_ordered(Config, State, Questions, Ids, Opts) ->
     case beamai_decision_common:validate_questions(Questions) of
         ok ->
             Module = provider_module(maps:get(provider, Config, systemone)),
             Request0 = #{
                 state => beamai_decision_common:normalize_state(State),
-                questions => beamai_decision_common:normalize_questions(Questions)
+                questions => beamai_decision_common:normalize_questions(Questions),
+                order => Ids
             },
             Request = case maps:get(extra, Opts, undefined) of
                 Extra when is_map(Extra) -> Request0#{extra => Extra};
                 _ -> Request0
             end,
             RetryOpts = beamai_llm_retry:opts(Config, Opts),
-            beamai_llm_retry:run(fun() -> Module:decide(Config, Request) end, RetryOpts);
+            case beamai_llm_retry:run(fun() -> Module:decide(Config, Request) end, RetryOpts) of
+                {ok, Resp} when is_map(Resp) -> {ok, Resp#{order => Ids}};
+                Other -> Other
+            end;
         Error ->
             Error
-    end;
-decide(_Config, _State, _Questions, _Opts) ->
-    {error, {invalid_questions, not_a_map}}.
+    end.
+
+%% @private 列表题目的 id 序（空 / 重复 id 报错）
+ordered_ids([]) ->
+    {error, {invalid_questions, empty}};
+ordered_ids(Questions) ->
+    case lists:all(fun({_Id, Q}) -> is_map(Q); (_) -> false end, Questions) of
+        false ->
+            {error, {invalid_questions, not_id_question_pairs}};
+        true ->
+            Ids = [to_bin(Id) || {Id, _} <- Questions],
+            case length(lists:usort(Ids)) =:= length(Ids) of
+                true -> {ok, Ids};
+                false -> {error, {invalid_questions, duplicate_ids}}
+            end
+    end.
 
 %%====================================================================
 %% 决策支持便捷接口
@@ -329,9 +364,110 @@ legend(Resp, Id) ->
         _ -> #{}
     end.
 
+%% @doc 按题序返回全部回答 `[{Id, Answer}]'（题目以列表给出时为声明序）
+-spec ordered_answers(response()) -> [{binary(), answer()}].
+ordered_answers(#{answers := Answers} = Resp) ->
+    Ids = case maps:get(order, Resp, undefined) of
+        L when is_list(L) -> L;
+        _ -> lists:sort(maps:keys(Answers))
+    end,
+    [{Id, maps:get(Id, Answers)} || Id <- Ids, maps:is_key(Id, Answers)].
+
+%% @doc 该题是否被拒答（拒答不影响其它题）
+-spec is_refused(response(), atom() | binary()) -> boolean().
+is_refused(Resp, Id) ->
+    case answer(Resp, Id) of
+        #{type := refused} -> true;
+        _ -> false
+    end.
+
+%% @doc 是 / 否题：P(是) ≥ 0.5（拒答 / 非是否题返回 undefined）
+-spec is_yes(response(), atom() | binary()) -> boolean() | undefined.
+is_yes(Resp, Id) ->
+    is_yes(Resp, Id, 0.5).
+
+%% @doc 是 / 否题：P(是) ≥ Threshold
+-spec is_yes(response(), atom() | binary(), number()) -> boolean() | undefined.
+is_yes(Resp, Id, Threshold) ->
+    case probability(Resp, Id) of
+        P when is_float(P) -> P >= Threshold;
+        undefined -> undefined
+    end.
+
+%% @doc choice 题：全部选项按概率从高到低 `[{Option, P}]'（没有分布时只有选中项）
+-spec ranked_options(response(), atom() | binary()) -> [{binary(), float()}].
+ranked_options(Resp, Id) ->
+    case answer(Resp, Id) of
+        #{type := choice, probabilities := Probs} when map_size(Probs) > 0 ->
+            lists:sort(fun({A, PA}, {B, PB}) -> {PA, B} >= {PB, A} end, maps:to_list(Probs));
+        #{type := choice, choice := C, confidence := Conf} ->
+            [{C, Conf}];
+        _ ->
+            []
+    end.
+
+%% @doc score 题：最可能等级的下标（0 基）；并列时取离期望等级近的
+%%
+%% 用它来**做决定**（Spring AI ScoreAnswer.getNearestLevel）：概率 0.5 / 0 / 0.5 时
+%% 期望值是 1（中间那级），而中间那级概率为 0；nearest_level 给出真正最可能的一级。
+-spec nearest_level(response(), atom() | binary()) -> non_neg_integer() | undefined.
+nearest_level(Resp, Id) ->
+    case level_distribution(Resp, Id) of
+        [] ->
+            case score(Resp, Id) of
+                S when is_float(S) -> round(S);
+                undefined -> undefined
+            end;
+        Dist ->
+            Exp = expected(Dist),
+            Max = lists:max([P || {_, P} <- Dist]),
+            Ties = [I || {I, P} <- Dist, P >= Max - 1.0e-9],
+            {_, Best} = lists:min([{abs(I - Exp), I} || I <- Ties]),
+            Best
+    end.
+
+%% @doc score 题：期望等级（∑ i·p_i，0 .. N-1）；没有分布时取服务端给的 score
+-spec expected_level(response(), atom() | binary()) -> float() | undefined.
+expected_level(Resp, Id) ->
+    case level_distribution(Resp, Id) of
+        [] -> score(Resp, Id);
+        Dist -> expected(Dist)
+    end.
+
+%% @doc score 题：期望等级四舍五入（可能落在概率为 0 的那一级，见 nearest_level/2）
+-spec rounded_level(response(), atom() | binary()) -> non_neg_integer() | undefined.
+rounded_level(Resp, Id) ->
+    case expected_level(Resp, Id) of
+        E when is_float(E) -> round(E);
+        undefined -> undefined
+    end.
+
 %%====================================================================
 %% 内部函数
 %%====================================================================
+
+%% @private score 题的 [{等级下标, 概率}]（按下标排序，概率已归一）
+level_distribution(Resp, Id) ->
+    case answer(Resp, Id) of
+        #{type := score, probabilities := Probs} when map_size(Probs) > 0 ->
+            Pairs = lists:sort([{binary_to_integer(K), P} || {K, P} <- maps:to_list(Probs),
+                                                           is_integer_key(K)]),
+            Total = lists:sum([P || {_, P} <- Pairs]),
+            case Total > 0 of
+                true -> [{I, P / Total} || {I, P} <- Pairs];
+                false -> []
+            end;
+        _ ->
+            []
+    end.
+
+expected(Dist) ->
+    float(lists:sum([I * P || {I, P} <- Dist])).
+
+is_integer_key(K) ->
+    try _ = binary_to_integer(K), true
+    catch _:_ -> false
+    end.
 
 %% @private 只把 decide 认识的选项透传
 decide_opts(Opts) ->

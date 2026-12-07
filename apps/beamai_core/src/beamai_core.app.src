@@ -69,7 +69,9 @@
         beamai_tool_index_keyword,
         beamai_tool_index_regex,
         beamai_tool_search,
-        beamai_utils
+        beamai_utils,
+        %% 并行分支 + 选择策略
+        beamai_parallel
     ]},
     {licenses, ["Apache-2.0"]},
     {links, [{"GitHub", "https://github.com/TTalkPro/beamai"}]}

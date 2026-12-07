@@ -48,6 +48,7 @@
 -export([content/1, content_blocks/1, thinking/1, reasoning_content/1]).
 -export([tool_calls/1, has_tool_calls/1]).
 -export([finish_reason/1, is_complete/1, needs_tool_call/1]).
+-export([finish_category/1, raw_finish_reason/1, is_refusal/1]).
 -export([usage/1, input_tokens/1, output_tokens/1, total_tokens/1]).
 
 %% 原始数据访问
@@ -85,7 +86,10 @@
     %% encrypted_content 原样拼回，使多轮工具调用保留推理上下文
     #{type := reasoning, id := binary(), text := binary(), summary := [binary()],
       encrypted_content := binary() | null} |
-    #{type := tool_use, id := binary(), name := binary(), input := map()}.
+    #{type := tool_use, id := binary(), name := binary(), input := map()} |
+    %% provider 返回、但框架不认识的块（如 Anthropic server_tool_use /
+    %% web_search_tool_result）：原样保留，回放历史时原样发回
+    #{type := unknown, raw := map()}.
 
 -type tool_call() :: #{
     id := binary(),
@@ -114,7 +118,11 @@
     details => map()  % Provider 特有的详细统计
 }.
 
--export_type([response/0, provider/0, content_block/0, tool_call/0, finish_reason/0, usage/0]).
+%% provider 无关的结束原因大类（对标 Spring AI 2.1 FinishReasonCategory）
+-type finish_category() :: completed | truncated | tool_call | filtered | other | unspecified.
+
+-export_type([response/0, provider/0, content_block/0, tool_call/0, finish_reason/0, usage/0,
+              finish_category/0]).
 
 %%====================================================================
 %% 构造函数
@@ -207,6 +215,63 @@ needs_tool_call(#{finish_reason := tool_use}) -> true;
 needs_tool_call(#{tool_calls := Calls}) when length(Calls) > 0 -> true;
 needs_tool_call(_) -> false.
 
+%% @doc 结束原因大类（provider 无关）
+%%
+%% | category | finish_reason |
+%% | completed | complete, stop_sequence |
+%% | truncated | length_limit, insufficient_resource, aborted |
+%% | tool_call | tool_use |
+%% | filtered | content_filtered, refusal |
+%% | other | pause_turn, error |
+%% | unspecified | unknown 及其它 |
+-spec finish_category(response() | finish_reason()) -> finish_category().
+finish_category(#{} = Resp) -> finish_category(finish_reason(Resp));
+finish_category(complete) -> completed;
+finish_category(stop_sequence) -> completed;
+finish_category(length_limit) -> truncated;
+finish_category(insufficient_resource) -> truncated;
+finish_category(aborted) -> truncated;
+finish_category(tool_use) -> tool_call;
+finish_category(content_filtered) -> filtered;
+finish_category(refusal) -> filtered;
+finish_category(pause_turn) -> other;
+finish_category(error) -> other;
+finish_category(_) -> unspecified.
+
+%% @doc provider 返回的原始结束原因（取不到返回 undefined）
+%%
+%% 中性枚举之外保留原值，便于排查（如 DeepSeek 的扩展取值都归到 unknown）。
+%% 按常见字段依次查找：`choices[0].finish_reason'（OpenAI 兼容）、`stop_reason'
+%% （Anthropic）、`done_reason'（Ollama）、`output.finish_reason'（DashScope）、
+%% `status'（OpenAI Responses）。
+-spec raw_finish_reason(response()) -> binary() | undefined.
+raw_finish_reason(#{raw := Raw}) when is_map(Raw) ->
+    first_binary([
+        case maps:get(<<"choices">>, Raw, undefined) of
+            [C | _] when is_map(C) -> maps:get(<<"finish_reason">>, C, undefined);
+            _ -> undefined
+        end,
+        maps:get(<<"stop_reason">>, Raw, undefined),
+        maps:get(<<"done_reason">>, Raw, undefined),
+        get_nested(Raw, [<<"output">>, <<"finish_reason">>], undefined),
+        maps:get(<<"status">>, Raw, undefined),
+        maps:get(<<"finish_reason">>, Raw, undefined)
+    ]);
+raw_finish_reason(_) ->
+    undefined.
+
+%% @doc 是否为拒答（provider 安全过滤 / 模型拒绝 / guardrail 合成）
+%%
+%% 拒答不是"格式不对"：结构化输出校验不应重试它，缓存不应存它。判据：
+%% finish_reason 为 refusal / content_filtered，或 metadata 带 `refusal'
+%% （OpenAI Responses 的 refusal 部件）或 `guardrail_refusal => true'
+%% （beamai_filters:safeguard_filter 合成）。
+-spec is_refusal(response() | map()) -> boolean().
+is_refusal(#{finish_reason := R}) when R =:= refusal; R =:= content_filtered -> true;
+is_refusal(#{metadata := #{refusal := _}}) -> true;
+is_refusal(#{metadata := #{guardrail_refusal := true}}) -> true;
+is_refusal(_) -> false.
+
 %% @doc 获取 Token 使用统计
 -spec usage(response()) -> usage().
 usage(#{usage := Usage}) -> Usage;
@@ -272,6 +337,10 @@ to_map(Resp) ->
 %%====================================================================
 %% 内部函数
 %%====================================================================
+
+first_binary([]) -> undefined;
+first_binary([B | _]) when is_binary(B), B =/= <<>> -> B;
+first_binary([_ | Rest]) -> first_binary(Rest).
 
 %% @private 获取嵌套值
 get_nested(Map, [], _Default) -> Map;

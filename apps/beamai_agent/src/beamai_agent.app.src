@@ -20,6 +20,7 @@
         beamai_agent_utils,
         beamai_benchmark,
         beamai_agent_delegate,
+        beamai_agent_seed_memory,
         %% 暂停快照存储
         beamai_pause_store,
         beamai_pause_store_ets,

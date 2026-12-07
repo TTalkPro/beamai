@@ -39,13 +39,19 @@ LLM 响应的统一抽象层：
 
 - **beamai_chat_request** - ChatRequest：一次调用的输入（messages + 本次调用参数），对标 Spring AI 的 Prompt
 - **beamai_chat_response** - LLM 统一响应访问器，抽象不同 Provider 的响应差异
-- **beamai_message** - 消息结构（role/content/content_blocks）与 provider 原生格式互转
+- **beamai_message** - 消息结构（role/content/content_blocks）与 provider 原生格式互转；`parts/1` 把一条消息
+  拆成有类型的部件（text / reasoning / tool_call / tool_result / media / unknown）
+- `beamai_chat_response:finish_category/1`（completed / truncated / tool_call / filtered / other /
+  unspecified）、`raw_finish_reason/1`、`is_refusal/1`；Anthropic 不认识的内容块原样保留为
+  `#{type := unknown, raw := map()}` 并在下一轮原样回放
 
 ### Filter 子系统
 
 - **beamai_filter** - Filter 钩子类型定义（around_turn/around_step/around_chat/around_tool + token_transform）
 - **beamai_filter_chain** - Filter 链组合与执行
-- **beamai_filters** - 内置 Filter 组合
+- **beamai_filters** - 内置 Filter 组合。`validation_turn_filter/3`、`schema_validation_turn_filter/3`
+  遇到拒答不重试（`on_refusal => return | error`）；`safeguard_filter` 合成的拒答带
+  `metadata.guardrail_refusal`
 
 ### 平台子系统
 
@@ -55,6 +61,9 @@ LLM 响应的统一抽象层：
 - **beamai_tool_error** - 工具调用统一错误结构
 - **beamai_tool_search** - 工具搜索（配合工具索引）
 - **beamai_tool_index** / **beamai_tool_index_keyword** / **beamai_tool_index_regex** - 工具索引（关键词 / 正则实现）
+- **beamai_parallel** - 并发分支 + 选择策略：`run(Branches, Policy)`，Policy 为 `all` / `first` / `{first, N}` /
+  `{first_matching, Pred}` / `{at_least, N, T}` / `{succeeded_within, T}` / `{with_timeout, P, T}`；
+  未选中分支被 kill，结果按声明序
 
 ### HTTP 子系统
 

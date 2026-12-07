@@ -24,6 +24,8 @@
     resume_action/3,
     replace_results_by_id/2,
     validate_resume_input/2,
+    validate_confirmation/3,
+    confirmation_plan/4,
     get_interrupt_tool_specs/1
 ]).
 
@@ -92,6 +94,11 @@ handle_interrupt(Type, Reason, Context, AgentState) ->
             Base#{phase => env_retry,
                   batch_messages => maps:get(batch_messages, Context, []),
                   failed_calls => maps:get(failed_calls, Context, [])};
+        confirmation ->
+            %% 工具确认：整批一个都没执行，携带整批与待确认调用（resume 逐个决策）
+            Base#{phase => confirmation,
+                  batch_tool_calls => maps:get(batch_tool_calls, Context, []),
+                  pending_tool_calls => maps:get(pending_tool_calls, Context, [])};
         _ ->
             Base#{phase => approval}
     end,
@@ -191,6 +198,97 @@ validate_resume_input(#{status := interrupted}, _HumanInput) ->
     ok;
 validate_resume_input(_, _) ->
     {error, invalid_interrupt_state}.
+
+%% @doc 确认暂停的决策校验（其它暂停一律 ok，`confirm' 决策除外）
+%%
+%% 确认暂停接受：
+%%   - `confirm' + Payload `#{decisions => #{Id => Decision}}'：每个待确认调用都要有决策；
+%%   - 批量 `approved' / `rejected'（binary 或 atom）：对全部待确认调用生效。
+-spec validate_confirmation(map(), term(), map()) -> ok | {error, term()}.
+validate_confirmation(#{phase := confirmation, pending_tool_calls := Pending}, Decision, Payload) ->
+    PendingIds = [get_tool_call_id(TC) || TC <- Pending],
+    case is_confirm(Decision) of
+        true ->
+            Decisions = decisions_of(Payload),
+            case [Id || Id <- PendingIds, not maps:is_key(Id, Decisions)] of
+                [] ->
+                    case [Id || Id <- PendingIds,
+                                normalize_decision(maps:get(Id, Decisions)) =:= invalid] of
+                        [] -> ok;
+                        Bad -> {error, {invalid_decisions, Bad}}
+                    end;
+                Missing ->
+                    {error, {missing_decisions, Missing}}
+            end;
+        false ->
+            case decision_kind(Decision) of
+                approved -> ok;
+                rejected -> ok;
+                _ -> {error, {confirmation_required, PendingIds}}
+            end
+    end;
+validate_confirmation(IntState, Decision, _Payload) ->
+    case is_confirm(Decision) of
+        true -> {error, {not_a_confirmation_interrupt, maps:get(phase, IntState, approval)}};
+        false -> ok
+    end.
+
+%% @doc 确认暂停的执行计划：按整批原序给出 `{execute, ToolCall}' 或 `{result, Msg}'
+%%
+%% 待确认调用按决策：批准 → 执行（`{approve, Args}' 替换参数）；拒绝 → 拒绝结果。
+%% 本批不需确认的调用照常执行。前提：已过 {@link validate_confirmation/3}。
+-spec confirmation_plan([map()], [map()], term(), map()) ->
+    [{execute, map()} | {result, map()}].
+confirmation_plan(Batch, Pending, Decision, Payload) ->
+    PendingIds = [get_tool_call_id(TC) || TC <- Pending],
+    Lookup = case is_confirm(Decision) of
+        true ->
+            Decisions = decisions_of(Payload),
+            fun(Id) -> normalize_decision(maps:get(Id, Decisions, reject)) end;
+        false ->
+            Bulk = case decision_kind(Decision) of
+                approved -> approve;
+                _ -> {reject, maps:get(message, Payload, undefined)}
+            end,
+            fun(_Id) -> Bulk end
+    end,
+    lists:map(fun(TC) ->
+        Id = get_tool_call_id(TC),
+        case lists:member(Id, PendingIds) of
+            false ->
+                {execute, TC};
+            true ->
+                case Lookup(Id) of
+                    approve ->
+                        {execute, TC};
+                    {approve, Args} ->
+                        {execute, apply_arg_override(TC, Id, #{args => Args})};
+                    {reject, Note} ->
+                        {result, (tool_result_msg(Id, reject_text(#{message => Note})))#{
+                                    name => get_tool_call_name(TC)}};
+                    _ ->
+                        {result, (tool_result_msg(Id, reject_text(#{})))#{
+                                    name => get_tool_call_name(TC)}}
+                end
+        end
+    end, Batch).
+
+%% @private 单个确认决策归一：approve | {approve, Args} | {reject, Note | undefined} | invalid
+normalize_decision(D) when D =:= approve; D =:= approved;
+                           D =:= <<"approve">>; D =:= <<"approved">> -> approve;
+normalize_decision({D, Args}) when (D =:= approve orelse D =:= approved), is_map(Args) ->
+    {approve, Args};
+normalize_decision(D) when D =:= reject; D =:= rejected;
+                           D =:= <<"reject">>; D =:= <<"rejected">> -> {reject, undefined};
+normalize_decision({D, Note}) when D =:= reject; D =:= rejected -> {reject, Note};
+normalize_decision(_) -> invalid.
+
+is_confirm(confirm) -> true;
+is_confirm(<<"confirm">>) -> true;
+is_confirm(_) -> false.
+
+decisions_of(#{decisions := D}) when is_map(D) -> D;
+decisions_of(_) -> #{}.
 
 %% @doc 获取 interrupt_tools 的 tool specs（用于发送给 LLM）
 %%

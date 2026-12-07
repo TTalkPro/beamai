@@ -705,6 +705,10 @@ extract_anthropic_content([#{<<"type">> := <<"tool_use">>} = B | Rest], Content,
     },
     Block = #{type => tool_use, id => Id, name => Name, input => Input},
     extract_anthropic_content(Rest, Content, [ToolCall | ToolCalls], [Block | Blocks]);
+%% 不认识的块（server_tool_use / web_search_tool_result / 未来新增类型）原样保留：
+%% 回放历史时适配器按原序发回，避免 provider 因缺块拒收或丢失上下文
+extract_anthropic_content([#{<<"type">> := _} = B | Rest], Content, ToolCalls, Blocks) ->
+    extract_anthropic_content(Rest, Content, ToolCalls, [#{type => unknown, raw => B} | Blocks]);
 extract_anthropic_content([_ | Rest], Content, ToolCalls, Blocks) ->
     extract_anthropic_content(Rest, Content, ToolCalls, Blocks).
 

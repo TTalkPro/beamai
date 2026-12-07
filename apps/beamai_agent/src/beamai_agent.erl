@@ -43,6 +43,7 @@
 
 %% 中断/恢复
 -export([resume/2, resume/3, resume/4]).
+-export([confirm/2, confirm/3]).
 -export([stream_resume/2, stream_resume/3]).
 -export([is_interrupted/1, get_interrupt_info/1]).
 
@@ -58,15 +59,19 @@
     content := binary(),                  %% LLM 最终回复文本
     tool_calls_made => [map()],           %% 本轮执行的所有 tool 调用记录
     finish_reason => beamai_chat_response:finish_reason(), %% LLM 停止原因（如 complete）
-    usage => map(),                       %% token 使用统计
+    usage => map(),                       %% token 使用统计（最后一次 LLM 调用）
+    total_usage => map(),                 %% 本次 run / resume 内全部 LLM 调用累计
     iterations => non_neg_integer()       %% tool loop 迭代次数
 }.
 
 -type interrupt_info() :: #{
     reason := term(),                     %% 中断原因
-    interrupt_type := tool_request | tool_result | callback | env_retry,
+    interrupt_type := tool_request | tool_result | callback | env_retry | confirmation,
     interrupted_tool_call => map(),       %% 触发中断的 tool_call
     completed_results => [map()],         %% 已完成的 tool 结果
+    %% interrupt_type=confirmation：待应用确认的调用（#{id, name, arguments}）与整批调用
+    pending_tool_calls => [map()],
+    tool_calls => [map()],
     created_at := integer()
 }.
 
@@ -493,7 +498,7 @@ resume(Agent, Decision, Payload, Opts) ->
         none ->
             {error, not_interrupted};
         {ok, #{interrupt_state := IntState} = Agent0} ->
-            case beamai_agent_interrupt:validate_resume_input(IntState, Decision) of
+            case validate_resume(IntState, Decision, Payload) of
                 {error, _} = Err ->
                     %% 输入不合法：不认领，暂停保持原样
                     Err;
@@ -509,6 +514,37 @@ resume(Agent, Decision, Payload, Opts) ->
                                            Payload, Opts)
                     end
             end
+    end.
+
+%% @doc 对确认暂停（interrupt_type = confirmation）逐个给出决策并续跑
+%%
+%% Decisions：`#{ToolCallId => Decision}'，Decision 为
+%%   `approve' | `{approve, NewArgs}' | `reject' | `{reject, Note}'
+%% （也接受 binary 形式 `<<"approved">>' / `<<"rejected">>'）。
+%% 每个待确认调用都必须有决策，否则 `{error, {missing_decisions, Ids}}'（暂停保持原样）。
+%% 整批按原序执行：被拒的合成"已拒绝[：理由]"结果，其余（含本批不需确认的调用）
+%% 经 ToolCallingManager 执行，然后循环继续。等价于
+%% `resume(Agent, confirm, #{decisions => Decisions})'。
+-spec confirm(beamai_agent_state:agent_state(), map()) ->
+    {ok, run_result(), beamai_agent_state:agent_state()} |
+    {interrupt, interrupt_info(), beamai_agent_state:agent_state()} |
+    {error, term()}.
+confirm(Agent, Decisions) ->
+    confirm(Agent, Decisions, #{}).
+
+%% @doc 同 confirm/2，Opts 同 run/3（`chat_opts'、`stream_token_handler'）
+-spec confirm(beamai_agent_state:agent_state(), map(), map()) ->
+    {ok, run_result(), beamai_agent_state:agent_state()} |
+    {interrupt, interrupt_info(), beamai_agent_state:agent_state()} |
+    {error, term()}.
+confirm(Agent, Decisions, Opts) when is_map(Decisions) ->
+    resume(Agent, confirm, #{decisions => Decisions}, Opts).
+
+%% @private 校验 resume 输入（确认暂停另外要求决策齐全）
+validate_resume(IntState, Decision, Payload) ->
+    case beamai_agent_interrupt:validate_resume_input(IntState, Decision) of
+        ok -> beamai_agent_interrupt:validate_confirmation(IntState, Decision, Payload);
+        Err -> Err
     end.
 
 %% @private 待恢复的 agent：本进程有中断态用本地的，否则回落 pause_store（跨重启）
@@ -595,8 +631,47 @@ stream_resume(Agent, Decision, Payload) ->
 resume_continuation(Agent1, Decision, Payload, IntState) ->
     case maps:get(phase, IntState, approval) of
         env_retry -> resume_env_raw(Agent1, Decision, IntState);
+        confirmation -> resume_confirmation_raw(Agent1, Decision, Payload, IntState);
         _ -> resume_approval_raw(Agent1, Decision, Payload, IntState)
     end.
+
+%% @private 确认暂停延续：按逐个决策执行 / 拒绝整批，跑续接循环
+%%
+%% 暂停时整批一个都没执行。这里按原序：被拒的合成拒绝结果，其余（批准的、以及
+%% 本批不需确认的）一起交 ToolCallingManager 执行（并发与否随 agent 配置），
+%% 结果按原序拼回。续跑时不再过 on_tool_call 门（与审批暂停的 approved 路径一致）。
+resume_confirmation_raw(Agent1, Decision, Payload, IntState) ->
+    #{max_tool_iterations := MaxIter, chat_client := ChatClient} = Agent1,
+    #{iteration := Iter, tool_calls_made := PrevCalls,
+      batch_tool_calls := Batch, pending_tool_calls := Pending} = IntState,
+    InitState = maps:get(saved_state, IntState, #{}),
+    Existing = maps:get(messages, IntState, []),
+    Plan = beamai_agent_interrupt:confirmation_plan(Batch, Pending, Decision, Payload),
+    ToRun = [TC || {execute, TC} <- Plan],
+    Ctx = resume_context(Agent1, InitState),
+    TCM = maps:get(tool_calling_manager, Agent1, beamai_tool_calling_manager:default()),
+    #{messages := RunMsgs, records := Records} =
+        case ToRun of
+            [] -> #{messages => [], records => []};
+            _ ->
+                beamai_tool_calling_manager:execute_tool_calls(TCM, ChatClient, ToRun, #{
+                    context => Ctx,
+                    parallel => maps:get(parallel_tools, Agent1, true),
+                    on_result => beamai_agent_tool_loop:agent_result_cb(Agent1)
+                })
+        end,
+    ById = maps:from_list([{maps:get(tool_call_id, M), M} || M <- RunMsgs,
+                                                             maps:is_key(tool_call_id, M)]),
+    Results = lists:filtermap(
+        fun({result, Msg}) -> {true, Msg};
+           ({execute, TC}) ->
+                {Id, _N, _A} = beamai_tool:parse_tool_call(TC),
+                case maps:find(Id, ById) of
+                    {ok, M} -> {true, M};
+                    error -> false
+                end
+        end, Plan),
+    {loop, continuation_opts(Existing, Results, PrevCalls ++ Records, MaxIter - Iter)}.
 
 %% @private 审批暂停延续：按决策要么执行被中断工具、要么用其结果消息，跑续接循环
 resume_approval_raw(Agent1, Decision, Payload, IntState) ->
@@ -777,13 +852,13 @@ is_interrupted(_) -> false.
 get_interrupt_info(#{interrupt_state := undefined}) ->
     undefined;
 get_interrupt_info(#{interrupt_state := IntState}) ->
-    #{
+    with_confirmation_info(#{
         reason => maps:get(reason, IntState),
         interrupt_type => maps:get(interrupt_type, IntState),
         interrupted_tool_call => maps:get(interrupted_tool_call, IntState, undefined),
         completed_results => maps:get(completed_tool_results, IntState, []),
         created_at => maps:get(created_at, IntState)
-    };
+    }, IntState);
 get_interrupt_info(_) ->
     undefined.
 
@@ -806,13 +881,16 @@ loop_opts(State, Opts) ->
         max_iterations => MaxIter,
         %% 只传 tool_loop 实际需要的字段，不传完整 agent state
         max_tool_iterations => maps:get(max_tool_iterations, State),
-        max_tool_calls => maps:get(max_tool_calls, State, infinity),
+        max_tool_calls => maps:get(max_tool_calls, State, 150),
         parallel_tools => maps:get(parallel_tools, State, true),
         interrupt_tools => maps:get(interrupt_tools, State, []),
         on_env_error => maps:get(on_env_error, State, proceed),
         memory => beamai_agent_state:memory(State),
         conversation_id => beamai_agent_state:conversation_id(State),
         meta => beamai_agent_callbacks:build_metadata(State),
+        max_tool_calls_per_tool => maps:get(max_tool_calls_per_tool, State, 40),
+        tool_call_limit_mode => maps:get(tool_call_limit_mode, State, tell_model),
+        confirmation => maps:get(confirmation, State, #{}),
         tool_calling_manager => maps:get(tool_calling_manager, State,
                                          beamai_tool_calling_manager:default()),
         %% 流式时透传 token 处理器；非流式为 undefined
@@ -841,11 +919,19 @@ finalize_turn(State0, Response, ToolCallsMade, Iterations) ->
         tool_calls_made => ToolCallsMade,
         finish_reason => beamai_chat_response:finish_reason(Response),
         usage => beamai_chat_response:usage(Response),
+        total_usage => total_usage(Response),
         iterations => Iterations
     },
     EndMeta = Meta#{turn_count => maps:get(turn_count, NewState)},
     beamai_agent_callbacks:invoke(on_turn_end, [EndMeta], Callbacks),
     {ok, Result, NewState}.
+
+%% @private 本次 run 累计用量（tool loop 挂在 metadata.total_usage；没有则同 usage）
+total_usage(Response) ->
+    case maps:get(metadata, Response, #{}) of
+        #{total_usage := U} -> U;
+        _ -> beamai_chat_response:usage(Response)
+    end.
 
 %% @private 构建 chat 选项
 %%
@@ -906,6 +992,7 @@ emit_event(Emitter, Type, Data, Extra) when is_function(Emitter, 3) ->
     ok.
 
 interrupt_event_type(env_retry) -> interrupt_requested;
+interrupt_event_type(confirmation) -> approval_requested;
 interrupt_event_type(_Approval) -> approval_requested.
 
 %% @private 决策只归类，不发布原始用户 payload
@@ -913,6 +1000,7 @@ decision_class(Decision) when Decision =:= approved; Decision =:= retry ->
     Decision;
 decision_class(<<"approved">>) -> approved;
 decision_class(<<"retry">>) -> retry;
+decision_class(confirm) -> confirm;
 decision_class(_) -> other.
 
 %% @private 保守错误归类，避免把任意 term 直接放进事件负载
@@ -947,11 +1035,23 @@ dispatch_agent_finished(Status, Extra, Meta, StartedAt, Emitter) ->
 prepare_interrupt(Agent, Type, Context) ->
     Reason = maps:get(reason, Context, undefined),
     {IntState, Agent1} = beamai_agent_interrupt:handle_interrupt(Type, Reason, Context, Agent),
-    Info = #{
+    Info0 = #{
         reason => Reason,
         interrupt_type => Type,
         interrupted_tool_call => maps:get(interrupted_tool_call, Context, undefined),
         completed_results => maps:get(completed_tool_results, Context, []),
         created_at => maps:get(created_at, IntState)
     },
-    {IntState, Agent1, Info}.
+    {IntState, Agent1, with_confirmation_info(Info0, IntState)}.
+
+%% @private 确认暂停：把待确认 / 整批调用以中性形状 #{id, name, arguments} 交给应用
+with_confirmation_info(Info, #{phase := confirmation, pending_tool_calls := Pending,
+                               batch_tool_calls := Batch}) ->
+    Info#{pending_tool_calls => [neutral_call(TC) || TC <- Pending],
+          tool_calls => [neutral_call(TC) || TC <- Batch]};
+with_confirmation_info(Info, _IntState) ->
+    Info.
+
+neutral_call(TC) ->
+    {Id, Name, Args} = beamai_tool:parse_tool_call(TC),
+    #{id => Id, name => Name, arguments => Args}.

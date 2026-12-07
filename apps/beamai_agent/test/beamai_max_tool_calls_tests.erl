@@ -21,10 +21,17 @@
 %% 配置
 %%====================================================================
 
-%% 缺省不设限：框架不替调用者判断"调几次算太多"
-default_is_infinity_test() ->
+%% 缺省同 Spring AI：总数 150、每工具 40；显式 infinity 关闭
+default_limits_test() ->
     {ok, State} = beamai_agent_state:create(#{llm => {mock, #{}}}),
-    ?assertEqual(infinity, maps:get(max_tool_calls, State)).
+    ?assertEqual(150, maps:get(max_tool_calls, State)),
+    ?assertEqual(40, maps:get(max_tool_calls_per_tool, State)).
+
+infinity_disables_test() ->
+    {ok, State} = beamai_agent_state:create(#{llm => {mock, #{}}, max_tool_calls => infinity,
+                                              max_tool_calls_per_tool => infinity}),
+    ?assertEqual(infinity, maps:get(max_tool_calls, State)),
+    ?assertEqual(infinity, maps:get(max_tool_calls_per_tool, State)).
 
 explicit_config_is_kept_test() ->
     {ok, State} = beamai_agent_state:create(#{llm => {mock, #{}}, max_tool_calls => 3}),
@@ -88,9 +95,11 @@ limit_one_stops_after_first_batch_test() ->
 %% 辅助
 %%====================================================================
 
+%% 本文件测总数上限的 error 语义；缺省模式已是 tell_model，这里显式指定 error
 agent(Extra) ->
     beamai_agent:new(maps:merge(
-        #{llm => {mock, #{}}, memory => false, plugins => [beamai_agent_test_plugin]},
+        #{llm => {mock, #{}}, memory => false, plugins => [beamai_agent_test_plugin],
+          tool_call_limit_mode => error},
         Extra)).
 
 %% LLM 每轮都要求调 N 个工具，永不收尾

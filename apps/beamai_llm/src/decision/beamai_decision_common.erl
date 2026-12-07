@@ -201,6 +201,11 @@ from_systemone(Raw, _Provider) ->
 %%
 %% choice 的 confidence：服务端给了用它，否则取选中项概率，再否则 1.0。
 -spec normalize_answer(map()) -> answer().
+normalize_answer(#{<<"type">> := T} = A) when T =:= <<"refusal">>; T =:= <<"refused">> ->
+    #{type => refused, reason => refusal_reason(maps:get(<<"refusal">>, A,
+                                                         maps:get(<<"reason">>, A, <<>>)))};
+normalize_answer(#{<<"refusal">> := R}) ->
+    #{type => refused, reason => refusal_reason(R)};
 normalize_answer(#{<<"choice">> := Choice} = A) when is_binary(Choice) ->
     Probs = probabilities(A),
     Confidence = case maps:get(<<"confidence">>, A, undefined) of
@@ -223,6 +228,9 @@ normalize_answer(#{<<"score">> := S} = A) when is_number(S) ->
       probabilities => probabilities(A), legend => Legend};
 normalize_answer(Other) ->
     #{type => unknown, raw => Other}.
+
+refusal_reason(R) when is_binary(R) -> R;
+refusal_reason(_) -> <<>>.
 
 probabilities(A) ->
     case maps:get(<<"probabilities">>, A, #{}) of
