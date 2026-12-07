@@ -106,7 +106,7 @@ reject_with_note_test() ->
         {ok, _, _} = beamai_agent:confirm(A1, #{<<"c2">> => {reject, <<"keep it">>}}),
         ?assertEqual([read_file], ran()),
         Content = tool_result_for(<<"c2">>, last_llm_messages()),
-        ?assertNotEqual(nomatch, binary:match(Content, <<"keep it">>))
+        ?assertEqual(<<"已拒绝执行：keep it"/utf8>>, Content)
     end).
 
 approve_with_new_args_test() ->

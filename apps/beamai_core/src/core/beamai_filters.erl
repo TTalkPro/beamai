@@ -189,7 +189,7 @@ approval_filter(ApproveFun) when is_function(ApproveFun, 2) ->
                 true ->
                     Rejection = beamai_tool:encode_result(
                         #{error => #{type => not_approved,
-                                     message => <<"已拒绝执行（未获批准）">>}}),
+                                     message => <<"已拒绝执行（未获批准）"/utf8>>}}),
                     #{result => Rejection, writes => #{}, context => Ctx};
                 false ->
                     Next(Req)
@@ -424,6 +424,7 @@ validate_result({ok, Response, _TCM, _Iter, Messages} = R, Req, Next, ValidateFu
             end.
 
 feedback_text(Reason) when is_binary(Reason) ->
-    <<"上一次回答未通过校验：", Reason/binary, "。请修正后重新作答。">>;
+    <<"上一次回答未通过校验："/utf8, Reason/binary, "。请修正后重新作答。"/utf8>>;
 feedback_text(Reason) ->
-    iolist_to_binary(io_lib:format("上一次回答未通过校验：~p。请修正后重新作答。", [Reason])).
+    %% 格式串含中文码点（>255），iolist_to_binary 会 badarg；按 Unicode 编码
+    unicode:characters_to_binary(io_lib:format("上一次回答未通过校验：~tp。请修正后重新作答。", [Reason])).

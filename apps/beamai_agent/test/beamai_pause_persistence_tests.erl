@@ -77,7 +77,7 @@ cross_restart_resume_test() ->
         {ok, Agent2} = beamai_agent:new(Cfg),
         ?assert(beamai_agent:is_interrupted(Agent2)),   %% 经 store 发现未决暂停
         {ok, Result, Agent3} = beamai_agent:resume(Agent2, <<"reply">>,
-                                                   #{message => <<"人类答复">>}),
+                                                   #{message => <<"人类答复"/utf8>>}),
         ?assertEqual(<<"resumed-done">>, maps:get(content, Result)),
         ?assertNot(beamai_agent:is_interrupted(Agent3))  %% 快照已清
     after
@@ -125,9 +125,9 @@ resume_reply_test() ->
             interrupt_tools => [#{name => <<"ask_human">>, description => <<"a">>,
                                   parameters => #{type => object, properties => #{}}}]}),
         {interrupt, _, A1} = beamai_agent:run(Agent, <<"go">>),
-        {ok, Result, _} = beamai_agent:resume(A1, <<"reply">>, #{message => <<"选 B">>}),
+        {ok, Result, _} = beamai_agent:resume(A1, <<"reply">>, #{message => <<"选 B"/utf8>>}),
         ?assertEqual(<<"ok">>, maps:get(content, Result)),
-        ?assertEqual(<<"选 B">>, tool_result_in_msgs(<<"c1">>))
+        ?assertEqual(<<"选 B"/utf8>>, tool_result_in_msgs(<<"c1">>))
     after
         meck:unload(beamai_chat_model)
     end.
@@ -175,12 +175,13 @@ resume_reject_with_reason_test() ->
                                   parameters => #{type => object, properties => #{}}}]}),
         {interrupt, _, A1} = beamai_agent:run(Agent, <<"go">>),
         {ok, Result, _} = beamai_agent:resume(A1, <<"rejected">>,
-                                              #{message => <<"有未结算金额">>}),
+                                              #{message => <<"有未结算金额"/utf8>>}),
         ?assertEqual(<<"ok">>, maps:get(content, Result)),
         Content = tool_result_in_msgs(<<"c1">>),
         ?assert(is_binary(Content)),
-        %% 结果为「已拒绝执行：<理由>」——断言含理由（避免跨文件中文前缀字节比对）
-        ?assertNotEqual(nomatch, binary:match(Content, <<"有未结算金额">>))
+        %% 结果为「已拒绝执行：<理由>」，整段是合法 UTF-8（曾因缺 /utf8 发给模型的是乱码）
+        ?assertEqual(<<"已拒绝执行：有未结算金额"/utf8>>, Content),
+        ?assertEqual(Content, unicode:characters_to_binary(Content))
     after
         meck:unload(beamai_chat_model)
     end.

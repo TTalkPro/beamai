@@ -127,7 +127,7 @@ search_tool_always_present_test() ->
 unindexed_tools_pass_through_test() ->
     with_mock(fun() ->
         K = search_chat_client(#{}),
-        Extra = #{name => <<"ask_human">>, description => <<"问人">>, parameters => #{}},
+        Extra = #{name => <<"ask_human">>, description => <<"问人"/utf8>>, parameters => #{}},
         Specs = beamai_tool_registry:specs(beamai_chat_client:tools(K)) ++ [Extra],
         {ok, _, _} = beamai_chat_client:invoke_chat(K, user(<<"q">>), #{tools => Specs}),
         receive {advertised, Names} ->

@@ -309,7 +309,7 @@ validation_turn_filter_reentry_test() ->
     end, Parent),
     Validate = beamai_filters:validation_turn_filter(
         fun(#{content := <<"good">>}) -> ok;
-           (_) -> {invalid, <<"必须是 good">>}
+           (_) -> {invalid, <<"必须是 good"/utf8>>}
         end, 2),
     K = chat_client_with_filters([Validate]),
     try
@@ -317,6 +317,26 @@ validation_turn_filter_reentry_test() ->
         {ok, Result, _} = beamai_agent:run(Agent, <<"go">>),
         ?assertEqual(<<"good">>, maps:get(content, Result)),
         %% 首答 bad → 重入一次 → good：LLM 两次
+        ?assertEqual(2, length(drain_llm_calls([])))
+    after
+        meck:unload(beamai_chat_model)
+    end.
+
+%% 非 binary 理由：反馈文本按 Unicode 拼（曾因 iolist_to_binary 遇中文码点崩溃）
+validation_turn_filter_non_binary_reason_test() ->
+    Parent = self(),
+    flush(),
+    _ = mock_llm2(fun(N) ->
+        C = case N of 1 -> <<"bad">>; _ -> <<"good">> end,
+        {ok, #{content => C, finish_reason => <<"stop">>}}
+    end, Parent),
+    Validate = beamai_filters:validation_turn_filter(
+        fun(#{content := <<"good">>}) -> ok; (_) -> {invalid, {not_good, 1}} end, 2),
+    K = chat_client_with_filters([Validate]),
+    try
+        {ok, Agent} = beamai_agent:new(#{chat_client => K, memory => false}),
+        {ok, Result, _} = beamai_agent:run(Agent, <<"go">>),
+        ?assertEqual(<<"good">>, maps:get(content, Result)),
         ?assertEqual(2, length(drain_llm_calls([])))
     after
         meck:unload(beamai_chat_model)

@@ -4,6 +4,18 @@
 
 ## [Unreleased]
 
+## [2.2.1] - 2026-12-07
+
+### Fixed
+
+- 中文二进制字面量缺 `/utf8`，发给模型的文字是乱码（每个码点被截成一个字节）：
+  `beamai_agent_interrupt` 的拒绝语「已拒绝执行[：理由]」（所有拒绝路径，含确认暂停）、
+  `beamai_filters` 审批拒绝的「已拒绝执行（未获批准）」与校验反馈「上一次回答未通过校验：…」。
+  前端（如 beamai_extra 的 AG-UI）显示的是自己的文字，于是模型与用户看到的不一致。
+- `validation_turn_filter` 的校验理由不是 binary 时，反馈文本用 `iolist_to_binary` 拼中文格式串会 badarg 崩溃；
+  改为按 Unicode 编码（`~tp`）。
+- 测试里的中文字面量同步补 `/utf8`，拒绝语改为整串比对（原先只比对理由以绕开乱码前缀）。
+
 ## [2.2.0] - 2026-12-07
 
 借鉴 Spring AI 2.1.0 GA 与 Spring AI Agent 0.8.0，设计见

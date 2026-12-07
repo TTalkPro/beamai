@@ -169,9 +169,9 @@ tool_result_msg(Id, Content) ->
 
 %% @private 拒绝语（可带理由）
 reject_text(#{message := R}) when is_binary(R), R =/= <<>> ->
-    <<"已拒绝执行：", R/binary>>;
+    <<"已拒绝执行："/utf8, R/binary>>;
 reject_text(_) ->
-    <<"已拒绝执行">>.
+    <<"已拒绝执行"/utf8>>.
 
 %% @private approved 时若 Payload 带 args 则替换被中断工具参数（构建扁平执行 TC）
 apply_arg_override(TC, Id, #{args := Args}) when is_map(Args) ->
