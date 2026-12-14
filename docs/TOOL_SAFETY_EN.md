@@ -15,7 +15,6 @@ Tool = #{
     parameters => #{
         query => #{type => string, required => true}
     },
-    strict_args => true,
     permissions => #{
         filesystem => true,
         network => false,
@@ -33,19 +32,20 @@ Tool = #{
 
 | Field | Default | Meaning |
 |---|---|---|
-| `strict_args` | `false` | Validate args with the JSON Schema generated from `parameters` before invocation; failures return `invalid_tool_args` |
+| `strict_args` | `true` | Before invocation, coerce boundary types, fill defaults, and validate against the JSON Schema projected from `parameters`; failures return `invalid_tool_args`. Set `false` for the legacy passthrough behavior |
 | `permissions` | undeclared | Metadata convention for filesystem/network/process/env access; `beamai_tool:validate/1` validates its shape |
 | `result_redaction` | `[]` | Ordered regex replacements applied after the tool result is encoded to text |
 | `max_result_bytes` | unlimited | Hard limit for the final encoded text; excess results produce `tool_result_too_large` |
 
-All policies are opt-in. Tools that omit these fields retain their existing
-behavior; no forced migration is required.
+Except for `strict_args`, these policies are opt-in. **Argument validation is
+on by default from 3.0.0.** Use `strict_args => false` to restore the old
+behavior explicitly.
 
 ## Execution Order
 
 The innermost terminal in `beamai_tool_executor` runs after a successful handler:
 
-1. Argument validation: before the handler when `strict_args => true`.
+1. Argument validation: before the handler when `strict_args` is enabled (the default).
 2. Handler execution: still uses the existing child process, timeout, and retry
    mechanisms.
 3. Result redaction: only for tools with `result_redaction`.

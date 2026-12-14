@@ -320,6 +320,7 @@ K = beamai:chat_client(#{}, [
 | `beamai_agent_tool_loop:loop_filter(LoopOpts)` | turn | **缺省 ReAct 循环**，由 agent 自动追加在 turn 链最内层；agent 配 `loop_filter` 可整体替换 |
 | `logging_filter()` | turn/chat/tool | 三链各记一对 debug 日志。放列表首位记全景；放在某 filter 之后则只看得到那层之内的改写 |
 | `safeguard_filter(Words)` / `(Words, Opts)` | chat | 敏感词命中即短路，不调 LLM，返回 `finish_reason=content_filtered` 的答复。Opts：`failure_response`、`case_sensitive`（缺省 `false`） |
+| `tool_availability_filter(Available)` | chat | 每次广播前按 `Available(Name)` 过滤暂时不可用的工具；不改注册，也不改历史 |
 | `timeout_filter(Ms)` | tool | 单个工具执行墙钟超时 → `{error, timeout}`（归类 transient） |
 | `approval_filter(ApproveFun)` | tool | 仅拦 `sensitive => true` 的工具；拒绝结果作正常工具结果回模型。非交互式——交互式审批用 callbacks 的 `on_tool_call` |
 | `validation_turn_filter(ValidateFun, MaxRetries)` | turn | 最终答案校验，不合格把原因作反馈重入循环；耗尽则原样返回 |
@@ -338,6 +339,17 @@ K = beamai:chat_client(#{}, [beamai_filters:safeguard_filter([<<"敏感词"/utf8
 
 但它就是子串匹配，**不是内容安全**：变形、拼音、Unicode 同形字、跨消息拼接一概拦不住。
 当粗筛与兜底用，真要做内容安全请接专门的审核模型。
+
+### tool_availability_filter：临时遮蔽工具
+
+```erlang
+K = beamai:chat_client(#{}, [beamai_filters:tool_availability_filter(fun(Name) ->
+    not mcp_cooling_down(Name)
+end)]).
+```
+
+`Available` 返回 `false` 的工具只从本轮 `opts.tools` 中移除；注册表、历史消息都不改。
+适用于 MCP 连接冷却这类「这一轮先不给模型看，但稍后恢复」的场景。
 
 ### schema_validation_turn_filter：结构化输出自纠
 

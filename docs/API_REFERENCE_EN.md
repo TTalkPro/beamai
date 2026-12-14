@@ -327,6 +327,10 @@ AI's split between `ChatClient`, `ToolCallbackResolver`/`ToolDefinition`/`ToolMe
              | #{max => integer(), delay => integer()},
     serial => boolean(),
     sensitive => boolean(),
+    strict_args => boolean(),
+    input_schema => map(),
+    args_validator => fun((args()) -> ok | true | false | {error, term()}),
+    dialect => default | openai_strict | gemini,
     return_direct => boolean(),
     filters => [filter_ref()],
     metadata => map()
@@ -353,8 +357,22 @@ AI's split between `ChatClient`, `ToolCallbackResolver`/`ToolDefinition`/`ToolMe
     required => boolean(),
     default => term(),
     enum => [term()],
+    const => term(),
+    format => binary(),
+    minimum => number(),
+    maximum => number(),
+    exclusive_minimum => number(),
+    exclusive_maximum => number(),
+    multiple_of => number(),
+    pattern => binary(),
+    min_length => non_neg_integer(),
+    max_length => non_neg_integer(),
+    min_items => non_neg_integer(),
+    max_items => non_neg_integer(),
+    unique_items => boolean(),
     items => param_spec(),
-    properties => parameters_schema()
+    properties => parameters_schema(),
+    additional_properties => boolean() | param_spec()
 }.
 ```
 
@@ -370,6 +388,59 @@ AI's split between `ChatClient`, `ToolCallbackResolver`/`ToolDefinition`/`ToolMe
 | `parse_tool_call/1` | Unpack an LLM `tool_call` map into `{Id, Name, Args}` |
 | `encode_result/1` | Render a tool result for inclusion in an LLM message |
 | `from_module/1` | Load all tools exposed by a module implementing `beamai_tool_behaviour` |
+
+> **3.0.0 behavior change**: `strict_args` defaults to `true`. Before invocation, top-level
+> values are coerced (`"3"` → `3`, `"true"` → `true`), missing parameters are filled from
+> `default`, and arguments are validated against the JSON Schema projected from `parameters`.
+> If validation fails, the handler is not called and the model receives structured feedback.
+> `strict_args => false` restores the legacy passthrough. `input_schema` takes precedence over
+> `parameters`, is validated leniently, and is never coerced.
+
+### Tool Parameter Schema: beamai_tool_schema
+
+Single-source projection and runtime preparation for parameter declarations: `parameters`
+is the source of truth, with one projected JSON Schema used both to advertise and validate
+the tool. An external `input_schema` is validated leniently instead.
+
+```erlang
+-spec params_to_json_schema(map()) -> map().
+
+-spec prepare_args(map(), term()) ->
+    {ok, map()}
+    | {error, #{errors := [binary()], message := binary(),
+                details => [beamai_json_schema:error()]}}.
+
+-spec coerce_args(map(), map()) -> {map(), [binary()], [binary()]}.
+-spec normalize_args(map()) -> map().
+-spec format_errors([beamai_json_schema:error()], map()) -> [binary()].
+-spec error_message([binary()]) -> binary().
+-spec within_budget(map()) -> boolean().
+-spec check_params(map()) -> ok | {error, [term()]}.
+```
+
+Top-level `null` means "not provided" and receives `default`. Coercion applies only to
+top-level parameters: integer, float, number, and boolean accept string forms; string,
+array, and object are not converted deeply. Unknown keys are preserved.
+
+### Tool Schema Dialect: beamai_tool_dialect
+
+Transforms JSON Schema into a provider wire dialect before advertisement. It does not
+participate in runtime validation.
+
+```erlang
+-spec transform(map(), default | openai_strict | gemini) ->
+    {ok, map()} | {error, reason()}.
+
+-type reason() ::
+    {node_budget | depth_limit | recursive_ref | missing_ref | unsupported_ref
+     | malformed | open_object | root_not_object | unknown_profile, term()}.
+```
+
+`default` returns the schema unchanged. `openai_strict` fills `additionalProperties: false`,
+requires every property, makes formerly optional properties nullable, rewrites `oneOf` to
+`anyOf`, merges `allOf`, and expands document-local `$ref`s; open objects and non-object
+roots are errors. `gemini` uppercases types and represents nullable types with `nullable`.
+The node budget is 100000 and depth limit is 100.
 
 ---
 
@@ -472,6 +543,8 @@ Composes and runs the onion chain for one phase.
     beamai_filter:filter().
 -spec safeguard_filter([binary()]) -> beamai_filter:filter().
 -spec safeguard_filter([binary()], map()) -> beamai_filter:filter().
+-spec tool_availability_filter(fun((binary()) -> boolean())) ->
+    beamai_filter:filter().
 -spec validation_turn_filter(fun((map()) -> ok | {invalid, term()}),
                              non_neg_integer()) ->
     beamai_filter:filter().
@@ -492,6 +565,7 @@ Composes and runs the onion chain for one phase.
 | `timeout_filter/1` | tool | Wall-clock timeout (ms) for a single tool execution |
 | `approval_filter/1` | tool | Rejects sensitive tools when the predicate returns `false` (non-interactive) |
 | `safeguard_filter/1,2` | chat | Substring pre-filter on a sensitive word list; short-circuits the LLM call |
+| `tool_availability_filter/1` | chat | Removes temporarily unavailable tools from this round's advertisement |
 | `validation_turn_filter/2` | turn | Re-enter the loop when the final answer fails a predicate; up to N retries |
 | `schema_validation_turn_filter/2,3` | turn | JSON Schema specialization of the above |
 | `token_redact_filter/2` | token_transform | Stateless per-token regex replacement |
@@ -652,14 +726,19 @@ Zero-dependency validator for a practical subset of DRAFT 2020-12. Atom and bina
 -type schema() :: map() | boolean().
 -type error()  :: #{path := binary(),
                     keyword := atom(),
-                    message := binary()}.
--type opts()   :: #{max_errors => pos_integer()}.
+                    message := binary(),
+                    property => binary()}.
+-type opts()   :: #{max_errors => pos_integer(), mode => strict | lenient}.
 ```
 
 | Function | Purpose |
 |----------|---------|
 | `validate/2,3` | Validate an instance; collects up to `max_errors` (default all) |
 | `error_message/1` | Render an error list as a single human-readable string |
+
+`mode => strict` is the default. `mode => lenient` favors passing: compositional keywords
+do not assert, unknown `type` values pass, and optional properties may be `null`. Use it
+for external schemas.
 
 ---
 
@@ -1080,6 +1159,11 @@ LLM = beamai_chat_model:create(zhipu, #{
 io:format("~ts~n", [beamai_chat_response:content(Resp)]).
 ```
 
+Common `create`/`chat` options include `model`, `api_key`, `base_url`, `timeout`,
+`connect_timeout`, `stream_timeout`, `first_byte_timeout`, `max_tokens`, `temperature`,
+and `configure_request`. Retry controls include `skip_types`, `retryable`,
+`empty_retries`, and `empty_exhausted`; per-call options override provider config.
+
 ---
 
 ### Error Structure: beamai_llm_error
@@ -1098,14 +1182,21 @@ A unified error type returned across all providers. Use `from_reason/1,2` to wra
 -spec retryable(llm_error()) -> boolean().
 -spec retry_after_ms(llm_error()) -> non_neg_integer() | undefined.
 -spec raw(llm_error()) -> term().
+-spec code(llm_error()) -> binary() | undefined.
+-spec is_quota_exhausted(term()) -> boolean().
+-spec is_context_overflow(term()) -> boolean().
+-spec content_filter_kind(term()) -> guardrail_refusal | provider_filter | undefined.
+-spec classify_body(atom() | undefined, term()) ->
+    quota_exhausted | context_overflow | rate_limit | undefined.
 ```
 
 #### Types
 
 ```erlang
--type error_type() :: rate_limit | server_error | client_error | auth
+-type error_type() :: rate_limit | quota_exhausted | context_overflow
+                    | empty_completion | server_error | client_error | auth
                     | timeout | network | invalid_response
-                    | api_error | unknown.
+                    | api_error | content_filtered | unknown.
 
 -type llm_error() :: #{
     '__llm_error__' := true,
@@ -1115,11 +1206,18 @@ A unified error type returned across all providers. Use `from_reason/1,2` to wra
     provider := atom() | undefined,
     retryable := boolean(),
     retry_after_ms := non_neg_integer() | undefined,
-    raw := term()
+    raw := term(),
+    code => binary()
 }.
 ```
 
 `retryable/1` and `retry_after_ms/1` are particularly useful for backoff loops: respect the suggested wait when present, otherwise fall back to your own policy for `rate_limit` and `server_error`.
+
+Provider-body business codes can narrow the classification. Quota exhaustion and overdue
+accounts map to non-retryable `quota_exhausted`; context-window overflow maps to
+non-retryable `context_overflow`; HTTP 402 is treated as quota exhaustion. `content_filtered`
+represents either a local guardrail or a provider refusal/safety filter and is also
+non-retryable.
 
 ---
 

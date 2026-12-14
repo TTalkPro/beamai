@@ -310,6 +310,7 @@ item-by-item trade-offs are in `design/spring_advisor_alignment.md`.)
 | `beamai_agent_tool_loop:loop_filter(LoopOpts)` | turn | The **default ReAct loop**, appended by the agent at the innermost position of the turn chain; replace it wholesale via the agent's `loop_filter` |
 | `logging_filter()` | turn/chat/tool | One pair of debug logs each for turn/chat/tool. Put it first in the list for the full picture; placed after another filter it only sees rewrites made inside that layer |
 | `safeguard_filter(Words)` / `(Words, Opts)` | chat | Short-circuits on a sensitive-word hit without calling the LLM, returning a reply with `finish_reason=content_filtered`. Opts: `failure_response`, `case_sensitive` (default `false`) |
+| `tool_availability_filter(Available)` | chat | Removes temporarily unavailable tools from each advertisement using `Available(Name)`; changes neither the registry nor history |
 | `timeout_filter(Ms)` | tool | Wall-clock timeout for a single tool execution → `{error, timeout}` (classified transient) |
 | `approval_filter(ApproveFun)` | tool | Only intercepts tools marked `sensitive => true`; a rejection goes back to the model as a normal tool result. Non-interactive — for interactive approval use the `on_tool_call` callback |
 | `validation_turn_filter(ValidateFun, MaxRetries)` | turn | Validates the final answer; on failure the reason is fed back and the loop re-entered; returns as-is once retries are exhausted |
@@ -330,6 +331,18 @@ into the model.
 But it is plain substring matching, **not content safety**: obfuscation, transliteration,
 Unicode homoglyphs, and content split across messages all get through. Use it as a coarse
 pre-filter and backstop; for real content safety, plug in a dedicated moderation model.
+
+### tool_availability_filter: temporarily hide tools
+
+```erlang
+K = beamai:chat_client(#{}, [beamai_filters:tool_availability_filter(fun(Name) ->
+    not mcp_cooling_down(Name)
+end)]).
+```
+
+A tool whose `Available` predicate returns `false` is only removed from this round's
+`opts.tools`; neither the registry nor the history changes. This fits MCP connection
+cooldowns: the tool is invisible this round, not permanently disabled.
 
 ### schema_validation_turn_filter: self-correcting structured output
 

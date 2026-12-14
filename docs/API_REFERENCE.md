@@ -11,6 +11,8 @@
   - [ChatClient：beamai_chat_client](#chat_clientbeamai_chat_client)
   - [Context：beamai_context](#contextbeamai_context)
   - [Tool：beamai_tool](#toolbeamai_tool)
+  - [工具参数 Schema：beamai_tool_schema](#工具参数-schemabeamai_tool_schema)
+  - [工具 Schema 方言：beamai_tool_dialect](#工具-schema-方言beamai_tool_dialect)
   - [Filter 系统](#filter-系统)
     - [beamai_filter](#beamai_filter)
     - [beamai_filter_chain](#beamai_filter_chain)
@@ -439,6 +441,10 @@ ChatClient 是基础设施层，负责工具注册、LLM 服务配置、Filter �
             | #{max => integer(), delay => integer()},
     serial => boolean(),
     sensitive => boolean(),
+    strict_args => boolean(),
+    input_schema => map(),
+    args_validator => fun((args()) -> ok | true | false | {error, term()}),
+    dialect => default | openai_strict | gemini,
     return_direct => boolean(),
     filters => [filter_ref()],
     metadata => map()
@@ -462,15 +468,77 @@ ChatClient 是基础设施层，负责工具注册、LLM 服务配置、Filter �
 }.
 
 -type param_spec() :: #{
-    type := string | integer | float | boolean | array | object,
+    type := string | integer | float | number | boolean | array | object,
     description => binary(),
     required => boolean(),
     default => term(),
     enum => [term()],
+    const => term(),
+    format => binary(),
+    minimum => number(),
+    maximum => number(),
+    exclusive_minimum => number(),
+    exclusive_maximum => number(),
+    multiple_of => number(),
+    pattern => binary(),
+    min_length => non_neg_integer(),
+    max_length => non_neg_integer(),
+    min_items => non_neg_integer(),
+    max_items => non_neg_integer(),
+    unique_items => boolean(),
     items => param_spec(),
-    properties => parameters_schema()
+    properties => parameters_schema(),
+    additional_properties => boolean() | param_spec()
 }.
 ```
+
+> **3.0.0 行为变化**：`strict_args` 缺省为 `true`。执行前做顶层边界强转
+>（`"3"` → `3`、`"true"` → `true`）、缺失参数补 `default`，然后按 `parameters`
+> 投影出的 JSON Schema 校验；不通过时 handler 不执行，模型收到结构化校验反馈。
+> `strict_args => false` 恢复旧行为。`input_schema` 优先于 `parameters`，按 lenient
+> 模式校验且不强转。
+
+### 工具参数 Schema：beamai_tool_schema
+
+参数声明的单源投影与运行时准备：`parameters` 是唯一事实源，同一份投影既发给模型，
+也用于 strict 校验；外来 `input_schema` 则用 lenient 模式做放行优先校验。
+
+```erlang
+-spec params_to_json_schema(map()) -> map().
+
+-spec prepare_args(map(), term()) ->
+    {ok, map()}
+    | {error, #{errors := [binary()], message := binary(),
+                details => [beamai_json_schema:error()]}}.
+
+-spec coerce_args(map(), map()) -> {map(), [binary()], [binary()]}.
+-spec normalize_args(map()) -> map().
+-spec format_errors([beamai_json_schema:error()], map()) -> [binary()].
+-spec error_message([binary()]) -> binary().
+-spec within_budget(map()) -> boolean().
+-spec check_params(map()) -> ok | {error, [term()]}.
+```
+
+顶层 `null` 视同未提供并补 `default`。强转只作用于顶层参数：integer / float / number /
+boolean 接受字符串形式，string / array / object 不做深转；未知键保留。
+
+### 工具 Schema 方言：beamai_tool_dialect
+
+发送给 provider 前的 JSON Schema 写法变换；不参与运行时校验。
+
+```erlang
+-spec transform(map(), default | openai_strict | gemini) ->
+    {ok, map()} | {error, reason()}.
+
+-type reason() ::
+    {node_budget | depth_limit | recursive_ref | missing_ref | unsupported_ref
+     | malformed | open_object | root_not_object | unknown_profile, term()}.
+```
+
+`default` 原样返回。`openai_strict` 铺满 `additionalProperties: false`、`required` 全量、
+可选属性改可空、`oneOf` 转 `anyOf`、合并 `allOf`、展开文档内 `$ref`；open object 或根
+非对象时报错。`gemini` 将类型大写并把可空类型转成 `nullable`。节点预算 100000、深度
+上限 100。
 
 ### Filter 系统
 
@@ -587,6 +655,10 @@ filter 列表位置决定洋葱层序：靠前 = 外层（前置先执行、后�
 
 %% chat 链敏感词拦截，带选项（failure_response / case_sensitive）
 -spec safeguard_filter([binary()], map()) -> beamai_filter:filter().
+
+%% chat 链工具可用性（暂时不可用的工具本轮不广播）
+-spec tool_availability_filter(fun((binary()) -> boolean())) ->
+    beamai_filter:filter().
 
 %% turn 链最终答案校验
 -spec validation_turn_filter(
@@ -803,10 +875,14 @@ Behaviour 回调：
 -type error() :: #{
     path := binary(),
     keyword := atom(),
-    message := binary()
+    message := binary(),
+    property => binary()
 }.
--type opts() :: #{max_errors => pos_integer()}.
+-type opts() :: #{max_errors => pos_integer(), mode => strict | lenient}.
 ```
+
+`mode => strict` 是默认；组合关键字与未知 `type` 按失败处理。`mode => lenient` 放行优先：
+组合关键字不断言、未知 `type` 放行、可选属性为 `null` 也放行，适合校验外部 schema。
 
 ### Prompt 模板：beamai_prompt
 
@@ -1507,8 +1583,16 @@ io:format("~ts~n", [beamai_chat_response:content(Resp)]).
 | `api_key` | API Key（除 ollama 外必填） |
 | `base_url` | 自定义 base URL（可选） |
 | `timeout` | 请求超时（毫秒） |
+| `connect_timeout` | 建立连接超时（毫秒） |
+| `stream_timeout` | 流式两条消息间的空闲超时（毫秒） |
+| `first_byte_timeout` | 流式从发出请求到第一块正文的超时（毫秒） |
 | `max_tokens` | 最大输出 tokens |
 | `temperature` | 采样温度（0.0-2.0） |
+| `configure_request` | 最终请求体钩子：`fun((Body, Config) -> Body)` |
+| `skip_types` | 这些错误类型一律不重试 |
+| `retryable` | `fun((LlmError) -> boolean())`，覆盖缺省重试判据 |
+| `empty_retries` | 空补全独立补打次数（缺省 `0`） |
+| `empty_exhausted` | 空补全耗尽后 `return`（缺省）或 `error` |
 
 ### 错误结构：beamai_llm_error
 
@@ -1549,8 +1633,10 @@ LLM 错误统一归一化结构。所有 Provider 抛出的错误都会经过此
 类型：
 
 ```erlang
--type error_type() :: rate_limit | server_error | client_error | auth |
-                      timeout | network | invalid_response | api_error | unknown.
+-type error_type() :: rate_limit | quota_exhausted | context_overflow |
+                      empty_completion | server_error | client_error | auth |
+                      timeout | network | invalid_response | api_error |
+                      content_filtered | unknown.
 
 -type llm_error() :: #{
     '__llm_error__' := true,
@@ -1560,11 +1646,17 @@ LLM 错误统一归一化结构。所有 Provider 抛出的错误都会经过此
     provider := atom() | undefined,
     retryable := boolean(),
     retry_after_ms := non_neg_integer() | undefined,
-    raw := term()
+    raw := term(),
+    code => binary()
 }.
 ```
 
 `retryable` 按具体原因判定：429、5xx、请求超时、连接被对端关闭、**连接建立失败**为可重试；4xx 参数错/鉴权、响应解析失败、`open_failed` 等为不可重试。`retry_after_ms` 优先从响应头 `Retry-After` 解析。
+
+正文业务码可以进一步收紧：额度用尽 / 欠费归 `quota_exhausted`，超上下文归
+`context_overflow`；两者都不可重试。HTTP 402 也归欠费。`content_filtered` 表示本地
+guardrail 或 provider 安全过滤，同样不可重试；`code/1`、`is_quota_exhausted/1`、
+`is_context_overflow/1`、`content_filter_kind/1`、`classify_body/2` 用于细分。
 
 ### HTTP 客户端：beamai_llm_http_client
 
