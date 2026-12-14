@@ -4,7 +4,7 @@
 %%% 对照 clj-agent filter-chain-design.md §3。均为纯构造器，返回 beamai_filter
 %%% 的 filter map，构建 ChatClient 时经 beamai_chat_client:new/2 的 filters 列表一次性给出。
 %%%
-%%%   chat 链：safeguard_filter/1,2
+%%%   chat 链：safeguard_filter/1,2、tool_availability_filter/1
 %%%   tool 链：timeout_filter/1、approval_filter/1
 %%%   turn 链：validation_turn_filter/2、schema_validation_turn_filter/2,3
 %%%   三链通吃：logging_filter/0
@@ -19,11 +19,55 @@
          safeguard_filter/1, safeguard_filter/2,
          validation_turn_filter/2, validation_turn_filter/3,
          schema_validation_turn_filter/2, schema_validation_turn_filter/3,
-         token_redact_filter/2, hold_release_filter/1]).
+         token_redact_filter/2, hold_release_filter/1,
+         tool_availability_filter/1]).
 
 %% 敏感词命中时的缺省答复（对照 Spring AI SafeGuardAdvisor 的 DEFAULT_FAILURE_RESPONSE）
 -define(DEFAULT_SAFEGUARD_RESPONSE,
         <<"抱歉，由于涉及敏感内容，我无法回应。换个话题或换种问法好吗？"/utf8>>).
+
+%%====================================================================
+%% chat 链：工具可用性
+%%====================================================================
+
+%% @doc 工具可用性 filter（chat 链）：每次 LLM 调用前，把**暂时不可用**的工具
+%% 从这一轮的广播列表（opts.tools）里拿掉——不删注册、不改历史
+%%
+%% 对照 clj-agent `tool-availability-filter`。Available 为 `fun(工具名 binary) -> boolean()`；
+%% 典型用法是 MCP 连接池里处于冷却期的 server 的工具（beamai_extra 的 beamai_mcp
+%% 提供谓词）——server 挂了，它的工具这段时间不给模型看，请求照常进行，而不是
+%% 每次都撞超时。谓词抛异常 / 返回非布尔 → 按可用处理（不因观察失败砍工具）。
+-spec tool_availability_filter(fun((binary()) -> boolean())) -> beamai_filter:filter().
+tool_availability_filter(Available) when is_function(Available, 1) ->
+    beamai_filter:new(<<"tool_availability">>, #{
+        around_chat => fun(#{opts := Opts} = Req, _FCtx, Next) ->
+            case maps:find(tools, Opts) of
+                {ok, Tools} when is_list(Tools), Tools =/= [] ->
+                    Kept = [T || T <- Tools, tool_available(Available, T)],
+                    Next(Req#{opts => Opts#{tools => Kept}});
+                _ ->
+                    Next(Req)
+            end
+        end
+    }).
+
+%% @private 单个广播项是否可用（取不到名字的透传）
+tool_available(Available, Tool) ->
+    case advertised_name(Tool) of
+        undefined -> true;
+        Name ->
+            try Available(Name) of
+                false -> false;
+                _ -> true
+            catch _:_ -> true
+            end
+    end.
+
+advertised_name(#{name := N}) -> N;
+advertised_name(#{<<"name">> := N}) -> N;
+advertised_name(#{function := #{name := N}}) -> N;
+advertised_name(#{<<"function">> := #{<<"name">> := N}}) -> N;
+advertised_name(_) -> undefined.
 
 %%====================================================================
 %% 三链通吃
