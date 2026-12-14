@@ -4,6 +4,62 @@
 
 ## [Unreleased]
 
+## [3.1.0] - 2026-12-14
+
+工具 schema 对齐 provider 官方文档（Anthropic structured outputs / define tools、OpenAI function calling）。
+设计见 [designs/tool_schema_wire.md](designs/tool_schema_wire.md)，清单见 [tasks/tool_schema_wire.md](tasks/tool_schema_wire.md)，
+起因见 [feedbacks/2026-12-14-tool-schema-vs-provider-docs.md](feedbacks/2026-12-14-tool-schema-vs-provider-docs.md)。
+
+版本号 3.1.0：新增能力 + 修 3.0.0 缺陷。⚠️ 迁移项只有一个——`beamai_tool:to_tool_spec/1` 不再变换方言，
+直接读它的 `parameters` 期待 strict 化 schema 的调用方改走 `beamai_llm_tool_adapter`（provider 请求路径）
+或 `beamai_tool_dialect:transform/2`（手动变换）。
+
+### Added
+
+- **provider 感知的 strict**：tool spec 新键 `strict => boolean()`，provider 配置 `strict_tools => true` 对全部工具开
+  （工具上 `strict => false` 优先）。方言由 `beamai_llm_tool_adapter` 按 provider 选：OpenAI Chat / Responses ⇒
+  `openai_strict` + `"strict": true`，Anthropic ⇒ `anthropic_strict` + `"strict": true`；DeepSeek 带 strict 时改走
+  `/beta/chat/completions`（官方要求）；DashScope 原生、智谱（两种形态）、xAI、OpenRouter、Moonshot、SiliconFlow、
+  Ollama 不带 strict、原 schema 发送。转换失败 / 超每请求上限（Anthropic：strict 工具 20、可选参数 24、联合类型 16；
+  OpenAI：嵌套 10 层、属性 5000、枚举值 1000、字符 120000）⇒ 该工具降级为非 strict + `logger:warning`。
+- 新方言 `anthropic_strict`：每个对象 `additionalProperties: false`、required 不铺满；删掉 Anthropic 不支持的约束
+  （数值边界、`multipleOf`、字符串长度、非 0/1 的 `minItems` / `maxItems`、`not`、`if/then/else`、`dependent*`、
+  `patternProperties`、允许表外的 `format`、含反向引用 / 环视 / `\b` / 超 100 次重复的 `pattern`）并写进 description
+  （另起一行 `约束：{JSON}`）；`anyOf` 与 type / properties 同层、复合 enum 报错。
+- `beamai_tool_dialect:wire/3`、`native_profile/1`；适配器 `to_openai/2`、`to_openai_responses/2`、`to_anthropic/2`
+  （选项 `strict_supported` / `strict_tools` / `native_extras`）、`wants_strict/2`；
+  `beamai_llm_provider_common:maybe_add_tools/3`、`strict_tool_opts/1`。
+- tool spec 新键 `input_examples => [map()]`（`beamai_tool:validate/1` 用运行时校验器逐个校验，不合 ⇒
+  `invalid_input_examples`；只发 Anthropic）与 `wire_extra => #{anthropic => Map, openai => Map}`（原样并进对应
+  provider 的工具对象，不覆盖 name / schema / strict；strict 与含代码执行的 `allowed_callers` 冲突 ⇒ 报错 / 降级）。
+- `beamai_tool:valid_name/1`、`sanitize_name/1`：工具名规则 `^[a-zA-Z0-9_-]{1,64}$`（OpenAI 与 Anthropic 的交集）。
+- `beamai_json_schema` 选项 `null_optional => absent | check`（缺省随 mode）。
+
+### Changed
+
+- 三个 OTP 应用（`beamai_core`、`beamai_llm`、`beamai_agent`）版本统一升级为 `3.1.0`。
+- ⚠️ `beamai_tool:to_tool_spec/1` **不再变换方言**：只带原 schema 与 `strict` / `dialect` / `input_examples` /
+  `wire_extra` 标记，方言在适配器里按 provider 应用。`dialect` 的含义改为「强制这个方言」（与 `strict` 同时给以它为准；
+  只有它是该 provider 的原生 strict 方言时才带 strict）。直接读 `to_tool_spec/1` 输出的 `parameters` 期待 strict 化
+  schema 的调用方要改走适配器或 `beamai_tool_dialect:transform/2`。
+- `beamai_tool:to_tool_schema/2` 的 anthropic 形态也带 strict / input_examples / wire_extra。
+- `beamai_tool:validate/1`：工具名不合规则 ⇒ `{invalid_name, Name, 建议名}`；`dialect` 多认 `anthropic_strict`；
+  新校验 `strict` / `input_examples` / `wire_extra`。`beamai_tool_registry:add/2`（ChatClient `add_tool` 等）遇到
+  不合规则的名字记 warning 并给建议名、照常注册（注册路径历来不跑 validate）。
+- `openai_strict`：同时清理 OpenAI 不支持的 `not`、`if/then/else`、`dependent*`、`patternProperties`、`unevaluated*`、
+  允许表外的 `format`（写进 description）；`allOf` 合并时 type 取交集、冲突报 `all_of_conflict`。
+- Responses API：非 strict 的统一格式工具显式带 `"strict": false`（Responses 的 function 工具 strict 缺省为 true）。
+- `beamai_llm_provider_common:maybe_add_tools/2` 按「provider 不认 strict」处理（强制 `dialect` 仍变换）。
+
+### Fixed
+
+- 嵌套可选参数给 `null` 被拒（开 `openai_strict` 时必撞：wire 上可空且必填，模型按文档给 `null`）：
+  `beamai_tool_schema:prepare_args/2` 的声明路径与 `input_schema` 路径都开 `null_optional => absent`，任意层非必填
+  属性的 null 视同没给（嵌套层 null 原样留给 handler）。
+- `openai_strict` 可选 enum 只在 type 里并了 null：enum 列表也加 `null`；可选 const 改 `anyOf [const, {type: null}]`。
+- 发给 Anthropic 的工具丢 `strict`（3.0.0 把 openai_strict 的结果原样发给 Claude 且不带 strict）。
+- `beamai_llm_tool_adapter:to_anthropic/1` 遇到 binary 键的原生工具（server tool 等）不再崩，原样透传。
+
 ## [3.0.0] - 2026-12-14
 
 主版本号升到 3：工具参数校验改为缺省开（破坏性变更，见 Changed）。

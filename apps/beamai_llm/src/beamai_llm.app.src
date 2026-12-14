@@ -1,6 +1,6 @@
 {application, beamai_llm, [
     {description, "Agent Framework LLM Layer - Multi-Provider Support"},
-    {vsn, "3.0.0"},
+    {vsn, "3.1.0"},
     {registered, []},
     {applications, [
         kernel,
