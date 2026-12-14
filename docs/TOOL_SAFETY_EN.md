@@ -41,6 +41,40 @@ Except for `strict_args`, these policies are opt-in. **Argument validation is
 on by default from 3.0.0.** Use `strict_args => false` to restore the old
 behavior explicitly.
 
+## Tool Name Rules
+
+Tool names must match `^[a-zA-Z0-9_-]{1,64}$` (the intersection of the OpenAI
+and Anthropic rules).
+
+- `beamai_tool:validate/1`: an invalid name yields `{invalid_name, Name, Suggested}`.
+- `beamai_tool:sanitize_name/1`: deterministic cleanup (illegal characters become
+  `_`; names longer than 64 characters are truncated and get a 6-character hash suffix).
+- `beamai_tool_registry:add/2` (used by `ChatClient:add_tool` and friends) does not
+  run `validate/1`: an invalid name only logs a `logger:warning` with a suggested
+  name, and the tool is still registered.
+
+## Provider-Aware Strict (3.1.0)
+
+With `strict => true` on the tool, or `strict_tools => true` in the provider
+configuration (a tool-level `strict => false` wins),
+`beamai_llm_tool_adapter` picks the dialect per provider and sends `"strict": true`:
+
+| Provider | Dialect / behavior |
+|---|---|
+| OpenAI Chat / Responses | `openai_strict` + `"strict": true` |
+| Anthropic | `anthropic_strict` + `"strict": true` |
+| DeepSeek | routes strict requests to `/beta/chat/completions` (required by the vendor) |
+| Others (DashScope, Zhipu, xAI, OpenRouter, Moonshot, SiliconFlow, Ollama) | original schema, no strict |
+
+If the transform fails or a per-request limit is exceeded (Anthropic: 20 strict
+tools, 24 optional parameters, 16 union types; OpenAI: 10 nesting levels, 5000
+properties, 1000 enum values, 120000 characters), that tool falls back to the
+original schema without strict and a `logger:warning` is emitted.
+
+`dialect => openai_strict | anthropic_strict | gemini` still forces a dialect
+(also applied in the adapter). Strict only affects the wire form sent to the
+model — **runtime validation always uses the original schema**.
+
 ## Execution Order
 
 The innermost terminal in `beamai_tool_executor` runs after a successful handler:

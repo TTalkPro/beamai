@@ -108,8 +108,11 @@ body_tools_test() ->
                                      <<"parameters">> => #{<<"type">> => <<"object">>}}},
     Builtin = #{<<"type">> => <<"web_search">>},
     Body = body(cfg(), ?MESSAGES, #{tools => [Unified, Registry, Builtin], tool_choice => {tool, <<"search">>}}),
+    %% strict => true ⇒ 适配器按 openai_strict 改写 schema（tool_schema_wire）
     ?assertEqual([#{<<"type">> => <<"function">>, <<"name">> => <<"get_weather">>,
-                    <<"description">> => <<"Weather">>, <<"parameters">> => #{<<"type">> => <<"object">>},
+                    <<"description">> => <<"Weather">>,
+                    <<"parameters">> => #{<<"type">> => <<"object">>, <<"properties">> => #{},
+                                          <<"required">> => [], <<"additionalProperties">> => false},
                     <<"strict">> => true},
                   #{<<"type">> => <<"function">>, <<"name">> => <<"search">>,
                     <<"description">> => <<"S">>, <<"parameters">> => #{<<"type">> => <<"object">>}},

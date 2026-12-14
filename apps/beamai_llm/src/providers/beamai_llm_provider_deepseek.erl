@@ -76,7 +76,7 @@
 -export([fim/2, stream_fim/3]).
 
 -ifdef(TEST).
--export([build_request_body/2, build_fim_request_body/2, chat_endpoint/1,
+-export([build_request_body/2, build_fim_request_body/2, chat_endpoint/2,
          build_fim_url/1]).
 -endif.
 
@@ -226,7 +226,7 @@ do_stream_fim(Config, Url, Headers, Body, Callback) ->
 
 base_url(_Config) -> ?DEEPSEEK_BASE_URL.
 
-endpoint(_Config, Request) -> chat_endpoint(Request).
+endpoint(Config, Request) -> chat_endpoint(Config, Request).
 
 headers(Config, _Request) -> build_headers(Config).
 
@@ -257,17 +257,23 @@ build_fim_url(Config) ->
 %% @private 选择 chat 端点
 %% 对话前缀续写（Beta）：任一消息标记 prefix => true 时路由到 /beta 端点
 %% （官方要求 base_url=https://api.deepseek.com/beta，拼接结果与此等价）。
-chat_endpoint(#{messages := Messages}) when is_list(Messages) ->
+%% strict 工具（Beta）同样只在 beta 端点生效：有工具要 strict 时也走 /beta。
+chat_endpoint(Config, #{messages := Messages} = Request) when is_list(Messages) ->
     HasPrefix = lists:any(
         fun(#{prefix := true}) -> true;
            (_) -> false
         end, Messages),
-    case HasPrefix of
+    case HasPrefix orelse wants_strict(Config, Request) of
         true -> ?DEEPSEEK_CHAT_BETA_ENDPOINT;
         false -> ?DEEPSEEK_ENDPOINT
     end;
-chat_endpoint(_) ->
+chat_endpoint(_Config, _) ->
     ?DEEPSEEK_ENDPOINT.
+
+wants_strict(Config, Request) ->
+    Tools = maps:get(tools, beamai_chat_request:options(Request), []),
+    beamai_llm_tool_adapter:wants_strict(
+      Tools, beamai_llm_provider_common:strict_tool_opts(Config)).
 
 %% @private 构建请求头
 build_headers(Config) ->
@@ -286,7 +292,9 @@ build_request_body(Config, Request) ->
     ?BUILD_BODY_PIPELINE(Base, [
         fun(B) -> beamai_llm_provider_common:maybe_add_top_p(B, Config) end,
         fun(B) -> beamai_llm_provider_common:maybe_add_params(B, Config, ?OPTIONAL_PARAMS) end,
-        fun(B) -> beamai_llm_provider_common:maybe_add_tools(B, Options) end,
+        %% DeepSeek strict（Beta）：带 strict 的请求由 chat_endpoint/2 改走 /beta
+        fun(B) -> beamai_llm_provider_common:maybe_add_tools(
+                    B, Options, beamai_llm_provider_common:strict_tool_opts(Config)) end,
         fun(B) -> add_tool_choice(B, Config, Options) end,
         fun(B) -> beamai_llm_provider_common:maybe_add_stream(B, Options) end,
         fun(B) -> beamai_llm_provider_common:maybe_add_stream_options(B, Config, Options) end,

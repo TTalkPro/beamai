@@ -234,7 +234,8 @@ maybe_add_stream_param(Params, _) ->
 
 %% @private 添加工具定义
 maybe_add_tools_param(Params, #{tools := Tools}) when Tools =/= [] ->
-    FormattedTools = beamai_llm_tool_adapter:to_openai(Tools),
+    %% DashScope 原生 API 不认 strict：原 schema 发送
+    FormattedTools = beamai_llm_tool_adapter:to_openai(Tools, #{strict_supported => false}),
     Params#{<<"tools">> => FormattedTools};
 maybe_add_tools_param(Params, _) ->
     Params.

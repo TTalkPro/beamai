@@ -26,6 +26,7 @@
 -export([mark_isolated_worker/0]).
 -export([new/2, new/3]).
 -export([validate/1]).
+-export([valid_name/1, sanitize_name/1]).
 
 %% API - 调用
 -export([invoke/2, invoke/3]).
@@ -85,9 +86,20 @@
     %% 作者补充校验：在声明校验通过后、对强转后的参数调用；ok | true 通过，
     %% {error, 理由（binary 或 binary 列表）} | false 拒绝。只能收紧、不能放宽。
     args_validator => fun((args()) -> ok | true | false | {error, term()}),
-    %% wire 方言（见 beamai_tool_dialect）：openai_strict 时 to_tool_spec/1 输出 strict 化
-    %% 的 parameters 并带 strict => true；转换失败（open object 等）则原样发、不带 strict。
-    dialect => default | openai_strict | gemini,
+    %% provider 感知的 strict（designs/tool_schema_wire.md §2）：true ⇒ 适配器按 provider
+    %% 选方言（OpenAI Chat / Responses ⇒ openai_strict，Anthropic ⇒ anthropic_strict）
+    %% 并带 "strict": true；不认 strict 的 provider 原样发。false 压过 provider 配置
+    %% strict_tools => true。缺省不设（跟随 provider 的 strict_tools，缺省关）。
+    strict => boolean(),
+    %% 强制 wire 方言（见 beamai_tool_dialect）：由适配器应用，与 strict 同时给以它为准；
+    %% 只有它是该 provider 的原生 strict 方言时才带 strict。default = 原样、不 strict。
+    %% 转换失败（open object 等）则原样发、不带 strict（logger:warning）。
+    dialect => default | openai_strict | anthropic_strict | gemini,
+    %% 调用示例（只发 Anthropic 的 input_examples）：validate/1 用运行时校验器逐个校验
+    input_examples => [map()],
+    %% 原样并进对应 provider 的工具对象（eager_input_streaming、defer_loading、
+    %% allowed_callers、cache_control 等）；name / description / schema / strict 不被覆盖
+    wire_extra => #{anthropic => map(), openai => map()},
     %% 执行权限声明（当前是元数据/审计约定；运行时 filter 可据此拦截）。
     permissions => #{
         filesystem => boolean(),
@@ -194,7 +206,10 @@ new(Name, Handler, Opts) ->
 
 %% @doc 验证工具定义的合法性
 %%
-%% 检查 name 必须为非空二进制，handler 必须是有效的处理器形式。
+%% 检查 name 合乎 provider 的工具名规则（`^[a-zA-Z0-9_-]{1,64}$`，OpenAI 与 Anthropic
+%% 的交集；不合 ⇒ `{invalid_name, Name, 建议名}`，建议名见 sanitize_name/1），
+%% handler 必须是有效的处理器形式，以及各可选键的形状（input_examples 逐个按运行时
+%% 校验器校验，不合 ⇒ `{invalid_input_examples, [{序号, 错误行}]}`）。
 %%
 %% @param ToolSpec 待验证的工具定义
 %% @returns ok 或 {error, 错误列表}
@@ -203,6 +218,10 @@ validate(#{name := Name, handler := Handler} = ToolSpec) ->
     Errors = lists:flatten([
         validate_name(Name),
         validate_handler(Handler),
+        validate_optional(maps:get(strict, ToolSpec, undefined),
+                          fun validate_boolean/1, invalid_strict),
+        validate_input_examples(ToolSpec),
+        validate_wire_extra(ToolSpec),
         validate_optional(maps:get(strict_args, ToolSpec, undefined),
                           fun validate_boolean/1, invalid_strict_args),
         validate_permissions(maps:get(permissions, ToolSpec, undefined)),
@@ -215,7 +234,7 @@ validate(#{name := Name, handler := Handler} = ToolSpec) ->
         validate_optional(maps:get(args_validator, ToolSpec, undefined),
                           fun(F) -> is_function(F, 1) end, invalid_args_validator),
         validate_optional(maps:get(dialect, ToolSpec, undefined),
-                          fun(D) -> lists:member(D, [default, openai_strict, gemini]) end,
+                          fun(D) -> lists:member(D, [default, openai_strict, anthropic_strict, gemini]) end,
                           invalid_dialect)
     ]),
     case Errors of
@@ -282,32 +301,18 @@ resolve_timeout(ToolSpec, Context) ->
 
 %% @doc 将工具定义转换为统一 tool spec 格式
 %%
-%% 返回包含 name、description、parameters（JSON Schema）的中间表示。
+%% 返回包含 name、description、parameters（**原** JSON Schema）的中间表示，另带上
+%% 工具声明的 `strict` / `dialect` / `input_examples` / `wire_extra`（有才带）。
+%% 方言**不在这里变换**：由 beamai_llm_tool_adapter 按 provider 选（设计
+%% designs/tool_schema_wire.md §2）。
 -spec to_tool_spec(tool_spec()) -> map().
 to_tool_spec(ToolSpec) ->
-    Params = wire_schema(ToolSpec),
     Base = #{
         name => maps:get(name, ToolSpec),
         description => maps:get(description, ToolSpec, <<"">>),
-        parameters => Params
+        parameters => wire_schema(ToolSpec)
     },
-    case maps:get(dialect, ToolSpec, default) of
-        default ->
-            Base;
-        openai_strict ->
-            case beamai_tool_dialect:transform(Params, openai_strict) of
-                {ok, Strict} -> Base#{parameters => Strict, strict => true};
-                {error, Reason} ->
-                    logger:warning("tool ~ts: openai_strict 转换失败，原样发送：~tp",
-                                   [maps:get(name, ToolSpec), Reason]),
-                    Base
-            end;
-        Dialect ->
-            case beamai_tool_dialect:transform(Params, Dialect) of
-                {ok, Out} -> Base#{parameters => Out};
-                {error, _} -> Base
-            end
-    end.
+    maps:merge(Base, maps:with([strict, dialect, input_examples, wire_extra], ToolSpec)).
 
 %% @private 发给模型的参数 schema：外来 input_schema 原样，否则由参数声明投影
 wire_schema(#{input_schema := Schema}) when is_map(Schema) -> Schema;
@@ -321,43 +326,81 @@ to_tool_schema(ToolSpec) ->
 %% @doc 将工具定义转换为指定提供商的 tool schema
 %%
 %% 支持 openai（含 ollama、zhipu、deepseek 等兼容格式）和 anthropic 格式。
+%% 单个工具、按「provider 认 strict」处理：`strict` / `dialect` 经
+%% beamai_tool_dialect:wire/3 选方言（openai ⇒ openai_strict，anthropic ⇒
+%% anthropic_strict）；anthropic 另带 input_examples；wire_extra 并进工具对象。
+%% 请求级的上限累计与 provider 的 strict_tools 见 beamai_llm_tool_adapter。
 -spec to_tool_schema(tool_spec(), openai | anthropic | atom()) -> map().
 to_tool_schema(ToolSpec, Provider) ->
     Spec = to_tool_spec(ToolSpec),
-    tool_spec_to_provider(Spec, Provider).
+    Target = case Provider of
+                 anthropic -> anthropic;
+                 _ -> openai
+             end,
+    [{Schema, Strict}] = beamai_tool_dialect:wire([wire_item(Spec, Target)], Target, #{}),
+    tool_spec_to_provider(Spec#{parameters => Schema}, Strict, Target).
 
 %%--------------------------------------------------------------------
 %% 提供商格式转换
 %%--------------------------------------------------------------------
 
+wire_item(#{name := Name, parameters := Params} = Spec, Target) ->
+    Item = maps:merge(#{name => Name, schema => Params}, maps:with([strict, dialect], Spec)),
+    case wire_extra_of(Spec, Target) of
+        #{allowed_callers := C} -> Item#{allowed_callers => C};
+        #{<<"allowed_callers">> := C} -> Item#{allowed_callers => C};
+        _ -> Item
+    end.
+
+wire_extra_of(Spec, Target) ->
+    case maps:get(wire_extra, Spec, #{}) of
+        #{Target := Extra} when is_map(Extra) -> Extra;
+        _ -> #{}
+    end.
+
+%% extra 先放、核心字段后覆盖：wire_extra 不能改 name / schema / strict
+merge_extra(Obj, Extra) ->
+    maps:merge(maps:fold(fun(K, V, Acc) -> Acc#{beamai_utils:to_binary(K) => V} end, #{}, Extra),
+               Obj).
+
 %% @private 根据提供商将统一 tool spec 转为对应格式
-tool_spec_to_provider(ToolSpec, anthropic) ->
-    to_anthropic_schema(ToolSpec);
-tool_spec_to_provider(ToolSpec, _) ->
-    to_openai_schema(ToolSpec).
+tool_spec_to_provider(Spec, Strict, anthropic) ->
+    to_anthropic_schema(Spec, Strict);
+tool_spec_to_provider(Spec, Strict, openai) ->
+    to_openai_schema(Spec, Strict).
 
 %% @private 转换为 OpenAI function calling 格式
-to_openai_schema(#{name := Name, description := Desc, parameters := Params} = Spec) ->
+to_openai_schema(#{name := Name, description := Desc, parameters := Params} = Spec, Strict) ->
     Func = #{
         <<"name">> => Name,
         <<"description">> => Desc,
         <<"parameters">> => Params
     },
+    Func1 = case Strict of
+                true -> Func#{<<"strict">> => true};
+                false -> Func
+            end,
     #{
         <<"type">> => <<"function">>,
-        <<"function">> => case Spec of
-                              #{strict := true} -> Func#{<<"strict">> => true};
-                              _ -> Func
-                          end
+        <<"function">> => merge_extra(Func1, wire_extra_of(Spec, openai))
     }.
 
 %% @private 转换为 Anthropic tool use 格式
-to_anthropic_schema(#{name := Name, description := Desc, parameters := Params}) ->
-    #{
+to_anthropic_schema(#{name := Name, description := Desc, parameters := Params} = Spec, Strict) ->
+    Tool = #{
         <<"name">> => Name,
         <<"description">> => Desc,
         <<"input_schema">> => Params
-    }.
+    },
+    Tool1 = case Strict of
+                true -> Tool#{<<"strict">> => true};
+                false -> Tool
+            end,
+    Tool2 = case maps:get(input_examples, Spec, []) of
+                [_ | _] = Examples -> Tool1#{<<"input_examples">> => Examples};
+                _ -> Tool1
+            end,
+    merge_extra(Tool2, wire_extra_of(Spec, anthropic)).
 
 %%====================================================================
 %% API - 查询
@@ -550,9 +593,111 @@ maybe_add_default_tags(Tool, DefaultTags) ->
 %% 内部函数 - 验证
 %%====================================================================
 
-%% @private 验证名称：必须为非空二进制
-validate_name(Name) when is_binary(Name), byte_size(Name) > 0 -> [];
+%% @private 验证名称：非空二进制，且合乎 `^[a-zA-Z0-9_-]{1,64}$`
+validate_name(Name) when is_binary(Name), byte_size(Name) > 0 ->
+    case valid_name(Name) of
+        true -> [];
+        false -> [{invalid_name, Name, sanitize_name(Name)}]
+    end;
 validate_name(_) -> [{invalid_name, <<"name must be a non-empty binary">>}].
+
+%% @doc 工具名是否合乎 provider 规则 `^[a-zA-Z0-9_-]{1,64}$`
+%%
+%% OpenAI（a-z A-Z 0-9 _ -，≤ 64）与 Anthropic（`^[a-zA-Z0-9_-]{1,128}$`）的交集。
+-spec valid_name(term()) -> boolean().
+valid_name(Name) when is_binary(Name), byte_size(Name) >= 1, byte_size(Name) =< 64 ->
+    lists:all(fun name_char/1, binary_to_list(Name));
+valid_name(_) ->
+    false.
+
+name_char(C) ->
+    (C >= $a andalso C =< $z) orelse (C >= $A andalso C =< $Z)
+        orelse (C >= $0 andalso C =< $9) orelse C =:= $_ orelse C =:= $-.
+
+%% @doc 把任意名字清洗成合法工具名（确定性）
+%%
+%% 非法字符（按码点；非 UTF-8 按字节）→ `_`；超过 64 字符 ⇒ 截前 57 个 + `_` +
+%% 6 位十六进制哈希（原名的 erlang:phash2）；全是非法字符（只剩 `_`）或为空 ⇒
+%% `tool_` + 哈希。合法的名字原样返回。
+-spec sanitize_name(binary() | atom() | string()) -> binary().
+sanitize_name(Name) when is_atom(Name) ->
+    sanitize_name(atom_to_binary(Name, utf8));
+sanitize_name(Name) when is_list(Name) ->
+    sanitize_name(unicode:characters_to_binary(Name));
+sanitize_name(Name) when is_binary(Name) ->
+    case valid_name(Name) of
+        true ->
+            Name;
+        false ->
+            Chars = case unicode:characters_to_list(Name) of
+                        L when is_list(L) -> L;
+                        _ -> binary_to_list(Name)
+                    end,
+            Clean = [case name_char(C) of true -> C; false -> $_ end || C <- Chars],
+            case lists:all(fun(C) -> C =:= $_ end, Clean) of
+                true ->
+                    <<"tool_", (name_hash(Name))/binary>>;
+                false when length(Clean) > 64 ->
+                    <<(list_to_binary(lists:sublist(Clean, 57)))/binary, "_",
+                      (name_hash(Name))/binary>>;
+                false ->
+                    list_to_binary(Clean)
+            end
+    end.
+
+name_hash(Name) ->
+    iolist_to_binary(io_lib:format("~6.16.0b", [erlang:phash2(Name, 16#1000000)])).
+
+%% @private input_examples：列表、每个都是 map、都过运行时校验
+validate_input_examples(#{input_examples := Examples} = ToolSpec) when is_list(Examples) ->
+    Spec = maps:remove(args_validator, ToolSpec),
+    {Bad, _} = lists:foldl(
+                 fun(Ex, {Acc, I}) when is_map(Ex) ->
+                         case beamai_tool_schema:prepare_args(Spec, Ex) of
+                             {ok, _} -> {Acc, I + 1};
+                             {error, #{errors := Lines}} -> {[{I, Lines} | Acc], I + 1}
+                         end;
+                    (Ex, {Acc, I}) ->
+                         {[{I, {not_a_map, Ex}} | Acc], I + 1}
+                 end, {[], 0}, Examples),
+    case Bad of
+        [] -> [];
+        _ -> [{invalid_input_examples, lists:reverse(Bad)}]
+    end;
+validate_input_examples(#{input_examples := Other}) ->
+    [{invalid_input_examples, Other}];
+validate_input_examples(_) ->
+    [].
+
+%% @private wire_extra：#{anthropic => map(), openai => map()}；strict 与
+%% Anthropic allowed_callers 含代码执行冲突（Anthropic 文档：程序化调用不兼容 strict）
+validate_wire_extra(#{wire_extra := Extra} = ToolSpec) when is_map(Extra) ->
+    Shape = case maps:keys(Extra) -- [anthropic, openai] of
+                [] ->
+                    [{invalid_wire_extra, Extra}
+                     || not lists:all(fun is_map/1, maps:values(Extra))];
+                Unknown ->
+                    [{invalid_wire_extra, {unknown_keys, Unknown}}]
+            end,
+    Strict = maps:get(strict, ToolSpec, false) =:= true
+             orelse maps:get(dialect, ToolSpec, default) =:= anthropic_strict,
+    Callers = case maps:get(anthropic, Extra, #{}) of
+                  #{allowed_callers := C} -> C;
+                  #{<<"allowed_callers">> := C} -> C;
+                  _ -> []
+              end,
+    CodeExec = is_list(Callers) andalso
+        lists:any(fun(C) ->
+                          case beamai_utils:to_binary(C) of
+                              <<"code_execution", _/binary>> -> true;
+                              _ -> false
+                          end
+                  end, Callers),
+    Shape ++ [{strict_conflict, allowed_callers} || Strict, CodeExec];
+validate_wire_extra(#{wire_extra := Other}) ->
+    [{invalid_wire_extra, Other}];
+validate_wire_extra(_) ->
+    [].
 
 %% @private 验证处理器：必须为 fun/1、fun/2、{M,F} 或 {M,F,A}
 validate_handler(Fun) when is_function(Fun, 1) -> [];

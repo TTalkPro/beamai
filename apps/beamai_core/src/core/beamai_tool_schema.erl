@@ -24,8 +24,13 @@
 %%% | string | 字符串 | 不转（数字不转成字符串） | — |
 %%% | array / object | — | 不转 | — |
 %%%
-%%% 顶层参数给 `null` 视同未给（再补 `default`）；未知键保留；嵌套对象 / 数组内部
+%%% 顶层参数给 `null` 视同未给（去掉再补 `default`）；未知键保留；嵌套对象 / 数组内部
 %%% 不做深转。
+%%%
+%%% **任意层**的非必填属性给 `null` 也视同没给（校验时 `null_optional => absent`，
+%%% 两条路径都开）：wire 上开了 OpenAI strict 时可选属性是可空且必填的，模型按文档
+%%% 会给 `null`。与顶层的差别：嵌套层的 null **原样留在**交给 handler 的参数里
+%%% （不删、不补 default），handler 要把 null 当「没给」处理。
 %%%
 %%% == 错误消息 ==
 %%%
@@ -169,7 +174,8 @@ prepare_args(#{input_schema := Schema} = ToolSpec, Args) when is_map(Schema) ->
         false ->
             author_check(ToolSpec, Args);
         true ->
-            case beamai_json_schema:validate(Schema, Norm, #{mode => lenient}) of
+            case beamai_json_schema:validate(Schema, Norm, #{mode => lenient,
+                                                              null_optional => absent}) of
                 ok -> author_check(ToolSpec, Args);
                 {error, Errors} -> fail(format_errors(Errors, Norm), Errors)
             end
@@ -179,7 +185,7 @@ prepare_args(ToolSpec, Args) ->
     {Coerced, CoerceLines, Failed} = coerce_args(Params, Args),
     Schema = params_to_json_schema(Params),
     Norm = normalize_args(Coerced),
-    SchemaErrors = case beamai_json_schema:validate(Schema, Norm) of
+    SchemaErrors = case beamai_json_schema:validate(Schema, Norm, #{null_optional => absent}) of
                        ok -> [];
                        {error, Es} -> [E || E <- Es, not failed_path(E, Failed)]
                    end,

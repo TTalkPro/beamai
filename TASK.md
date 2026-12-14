@@ -130,6 +130,17 @@ OpenAI provider encode/decode。`run/0` 现在输出统一汇总表，单场景�
 基线数据：[`benchmarks/BASELINE.md`](benchmarks/BASELINE.md)。
 核心场景提交：`42d8bd8`。
 
+### 工具 schema 对齐 provider 文档 — 实施完成，发布为 3.1.0
+
+> 设计文档：[`designs/tool_schema_wire.md`](designs/tool_schema_wire.md)
+> 执行清单：[`tasks/tool_schema_wire.md`](tasks/tool_schema_wire.md)
+> 起因：[`feedbacks/2026-12-14-tool-schema-vs-provider-docs.md`](feedbacks/2026-12-14-tool-schema-vs-provider-docs.md)
+
+对照 Anthropic structured outputs / define tools 与 OpenAI function calling 文档：修嵌套可选 null 被拒与可选 enum 不可空（3.0.0 缺陷）、
+provider 感知的 strict（适配器按 provider 选方言）、新 `anthropic_strict`、`openai_strict` 清理与上限降级、工具名校验与 MCP 名字清洗、
+`input_examples` / `wire_extra` 透传。同一套决定在 clj-agent 同步做（TS-05～TS-08）。
+验证：`rebar3 eunit` 1233 / 0，xref、dialyzer 0 告警，check_app_modules ok；beamai_extra MCP 名字清洗另见其 CHANGELOG。
+
 ### 工具参数 schema 统一 + provider 层借鉴（对照 clj-agent 1.0）— 实施完成，定为 3.0.0（未提交）
 
 > 设计文档：[`designs/tool_schema_unify.md`](designs/tool_schema_unify.md)

@@ -143,7 +143,7 @@ build_request_body(Config, Request) ->
         fun(B) -> beamai_llm_provider_common:maybe_add_params(B, Params, ?PASSTHROUGH_PARAMS) end,
         fun(B) -> add_reasoning(B, Params) end,
         fun(B) -> add_text_format(B, Params) end,
-        fun(B) -> add_tools(B, Options) end,
+        fun(B) -> add_tools(B, Options, Params) end,
         fun(B) -> add_tool_choice(B, Options) end,
         fun(B) -> beamai_llm_provider_common:maybe_add_stream(B, Options) end
     ]).
@@ -222,9 +222,10 @@ normalize_response_format(Format) ->
         _ -> F1
     end.
 
-add_tools(Body, #{tools := Tools}) when is_list(Tools), Tools =/= [] ->
-    Body#{<<"tools">> => beamai_llm_tool_adapter:to_openai_responses(Tools)};
-add_tools(Body, _) ->
+add_tools(Body, #{tools := Tools}, Params) when is_list(Tools), Tools =/= [] ->
+    Body#{<<"tools">> => beamai_llm_tool_adapter:to_openai_responses(
+                           Tools, beamai_llm_provider_common:strict_tool_opts(Params))};
+add_tools(Body, _, _Params) ->
     Body.
 
 %% @private tool_choice：指定函数时为扁平 {type: function, name}

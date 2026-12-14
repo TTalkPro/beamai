@@ -141,7 +141,7 @@ build_request_body(Config, Request) ->
         fun(B) -> maybe_add_system(B, SystemPrompt, CacheStrategy,
                                    cache_control_for(TtlSpec, system)) end,
         fun(B) -> maybe_add_tools(B, Options, CacheStrategy,
-                                  cache_control_for(TtlSpec, tools)) end,
+                                  cache_control_for(TtlSpec, tools), Config) end,
         fun(B) -> maybe_add_web_search(B, Config) end,
         fun(B) -> maybe_add_tool_choice(B, beamai_chat_request:options(Request)) end,
         fun(B) -> maybe_add_thinking(B, Config) end,
@@ -176,14 +176,16 @@ maybe_add_system(Body, SystemPrompt, Strategy, CC) ->
 %% @private 添加工具定义
 %% 命中 tools 缓存策略时，在最后一个 tool 上注入 cache_control，
 %% 该断点之前的所有 tools 定义将被缓存。
-maybe_add_tools(Body, #{tools := Tools}, Strategy, CC) when Tools =/= [] ->
-    Formatted = beamai_llm_tool_adapter:to_anthropic(Tools),
+%% strict 工具走 anthropic_strict（beamai_llm_tool_adapter，配置 strict_tools 对全部开）。
+maybe_add_tools(Body, #{tools := Tools}, Strategy, CC, Config) when Tools =/= [] ->
+    Formatted = beamai_llm_tool_adapter:to_anthropic(
+                  Tools, beamai_llm_provider_common:strict_tool_opts(Config)),
     Final = case caches_tools(Strategy) of
         true -> add_cache_control_to_last(Formatted, CC);
         false -> Formatted
     end,
     Body#{<<"tools">> => Final};
-maybe_add_tools(Body, _, _Strategy, _CC) ->
+maybe_add_tools(Body, _, _Strategy, _CC, _Config) ->
     Body.
 
 %% @private 添加 tool_choice（Anthropic 格式）

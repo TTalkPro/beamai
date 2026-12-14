@@ -374,8 +374,12 @@ ChatClient 是基础设施层，负责工具注册、LLM 服务配置、Filter �
 %% 创建工具定义（带 description / parameters / tag / timeout / retry 等）
 -spec new(binary(), handler(), map()) -> tool_spec().
 
-%% 验证工具定义的合法性
+%% 验证工具定义的合法性（工具名不合 ^[a-zA-Z0-9_-]{1,64}$ ⇒ {invalid_name, Name, 建议名}）
 -spec validate(tool_spec()) -> ok | {error, [term()]}.
+
+%% 工具名规则（OpenAI 与 Anthropic 的交集）与确定性清洗（非法字符 → _，超 64 截断 + 6 位哈希）
+-spec valid_name(term()) -> boolean().
+-spec sanitize_name(binary() | atom() | string()) -> binary().
 
 %% 调用工具（空上下文）
 -spec invoke(tool_spec(), args()) -> tool_result().
@@ -444,7 +448,10 @@ ChatClient 是基础设施层，负责工具注册、LLM 服务配置、Filter �
     strict_args => boolean(),
     input_schema => map(),
     args_validator => fun((args()) -> ok | true | false | {error, term()}),
-    dialect => default | openai_strict | gemini,
+    strict => boolean(),
+    dialect => default | openai_strict | anthropic_strict | gemini,
+    input_examples => [map()],
+    wire_extra => #{anthropic => map(), openai => map()},
     return_direct => boolean(),
     filters => [filter_ref()],
     metadata => map()
@@ -498,6 +505,16 @@ ChatClient 是基础设施层，负责工具注册、LLM 服务配置、Filter �
 > `strict_args => false` 恢复旧行为。`input_schema` 优先于 `parameters`，按 lenient
 > 模式校验且不强转。
 
+> **3.1.0 provider 感知的 strict**（[designs/tool_schema_wire.md](../designs/tool_schema_wire.md)）：
+> `strict => true`（或 provider 配置 `strict_tools => true`，工具 `strict => false` 优先）时由
+> `beamai_llm_tool_adapter` 按 provider 选方言——OpenAI Chat / Responses ⇒ `openai_strict`，
+> Anthropic ⇒ `anthropic_strict`，都带 `"strict": true`；DeepSeek 带 strict 时改走 `/beta`；
+> 其他 provider 原样发、不带 strict。`dialect` 改为「强制这个方言」，也在适配器里应用。
+> `to_tool_spec/1` 不再变换 schema，只带 `strict` / `dialect` / `input_examples` / `wire_extra`。
+> 转换失败或超每请求上限的工具降级为原 schema、不带 strict（`logger:warning`）。
+> `input_examples` 只发 Anthropic（`validate/1` 逐个按运行时校验器校验）；`wire_extra` 原样并进
+> 对应 provider 的工具对象。运行时校验永远按原 schema。
+
 ### 工具参数 Schema：beamai_tool_schema
 
 参数声明的单源投影与运行时准备：`parameters` 是唯一事实源，同一份投影既发给模型，
@@ -519,7 +536,9 @@ ChatClient 是基础设施层，负责工具注册、LLM 服务配置、Filter �
 -spec check_params(map()) -> ok | {error, [term()]}.
 ```
 
-顶层 `null` 视同未提供并补 `default`。强转只作用于顶层参数：integer / float / number /
+顶层 `null` 视同未提供并补 `default`；**任意层**的非必填属性给 `null` 也视同没给
+（`beamai_json_schema` 选项 `null_optional => absent`，两条路径都开），但嵌套层的 null
+原样留在交给 handler 的参数里。强转只作用于顶层参数：integer / float / number /
 boolean 接受字符串形式，string / array / object 不做深转；未知键保留。
 
 ### 工具 Schema 方言：beamai_tool_dialect
@@ -527,18 +546,30 @@ boolean 接受字符串形式，string / array / object 不做深转；未知键
 发送给 provider 前的 JSON Schema 写法变换；不参与运行时校验。
 
 ```erlang
--spec transform(map(), default | openai_strict | gemini) ->
+-spec transform(map(), default | openai_strict | anthropic_strict | gemini) ->
     {ok, map()} | {error, reason()}.
+
+%% 一批工具 → 每个工具的 {wire schema, 是否带 strict}（适配器用）
+-spec wire([wire_item()], openai | anthropic,
+           #{strict_supported => boolean(), strict_tools => boolean()}) ->
+    [{map(), boolean()}].
 
 -type reason() ::
     {node_budget | depth_limit | recursive_ref | missing_ref | unsupported_ref
-     | malformed | open_object | root_not_object | unknown_profile, term()}.
+     | malformed | open_object | root_not_object | unknown_profile
+     | all_of_conflict | any_of_with_siblings | complex_enum, term()}.
 ```
 
 `default` 原样返回。`openai_strict` 铺满 `additionalProperties: false`、`required` 全量、
-可选属性改可空、`oneOf` 转 `anyOf`、合并 `allOf`、展开文档内 `$ref`；open object 或根
+可选属性改可空（type 并 `"null"`，enum 加 `null`，const 改 `anyOf [const, null]`）、`oneOf` 转
+`anyOf`、合并 `allOf`（type 冲突报错）、展开文档内 `$ref`，删掉 OpenAI 不支持的 `not` /
+`if/then/else` / `dependent*` / `patternProperties` / `unevaluated*` / 允许表外的 `format`；
+`anthropic_strict` 只关 `additionalProperties`（required 不铺满），另删数值边界、字符串长度、
+非 0/1 的 `minItems` / `maxItems`、Anthropic 不支持的 `pattern` 与 `format`，`anyOf` 与 type 同层、
+复合 enum 报错。删掉的约束写进 description（另起一行 `约束：{JSON}`）。open object 或根
 非对象时报错。`gemini` 将类型大写并把可空类型转成 `nullable`。节点预算 100000、深度
-上限 100。
+上限 100。`wire/3` 的每请求上限：Anthropic strict 工具 ≤ 20、可选参数合计 ≤ 24、联合类型
+≤ 16；OpenAI 单 schema 嵌套 ≤ 10、属性 ≤ 5000、枚举值 ≤ 1000、字符 ≤ 120000。
 
 ### Filter 系统
 
@@ -1915,11 +1946,21 @@ JSON 解析的内部实现，提供 JSON 提取、修复、边界定位等底层
 -spec to_provider([tool() | tool_spec()], atom()) -> [map()].
 -spec from_provider([map()], atom()) -> [tool()].
 
-%% 单独命名
+%% 单独命名（/1 = provider 认 strict、strict_tools 关）
 -spec to_openai([tool() | tool_spec()]) -> [map()].
+-spec to_openai([tool() | tool_spec()], opts()) -> [map()].
+-spec to_openai_responses([tool() | tool_spec()]) -> [map()].
+-spec to_openai_responses([tool() | tool_spec()], opts()) -> [map()].
 -spec from_openai([map()]) -> [tool()].
 -spec to_anthropic([tool() | tool_spec()]) -> [map()].
+-spec to_anthropic([tool() | tool_spec()], opts()) -> [map()].
 -spec from_anthropic([map()]) -> [tool()].
+%% 这批工具是否会请求 strict（DeepSeek 据此走 /beta）
+-spec wants_strict([map()], opts()) -> boolean().
+
+-type opts() :: #{strict_supported => boolean(),   %% 缺省 true
+                  strict_tools => boolean(),       %% 缺省 false
+                  native_extras => boolean()}.     %% Anthropic 带 input_examples / wire_extra，缺省 true
 ```
 
 类型：
@@ -1953,7 +1994,9 @@ Provider 模块共享的工具函数（URL 构建、请求头、流式事件累�
 %% 请求头与请求体
 -spec build_bearer_auth_headers(map()) -> [{binary(), binary()}].
 -spec maybe_add_stream(map(), map()) -> map().
--spec maybe_add_tools(map(), map()) -> map().
+-spec maybe_add_tools(map(), map()) -> map().          %% provider 不认 strict
+-spec maybe_add_tools(map(), map(), beamai_llm_tool_adapter:opts()) -> map().
+-spec strict_tool_opts(map()) -> beamai_llm_tool_adapter:opts().
 -spec maybe_add_top_p(map(), map()) -> map().
 -spec maybe_add_tool_choice(map(), map()) -> map().
 -spec maybe_add_params(map(), map(), [{atom(), binary()}]) -> map().

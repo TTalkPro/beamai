@@ -38,6 +38,33 @@ Tool = #{
 除 `strict_args` 外，这些策略都是 opt-in。**参数校验在 3.0.0 起缺省开启**；旧行为可用
 `strict_args => false` 显式关闭。
 
+## 工具名规则
+
+工具名必须匹配 `^[a-zA-Z0-9_-]{1,64}$`（OpenAI 与 Anthropic 的交集）。
+
+- `beamai_tool:validate/1`：名字不合规 ⇒ `{invalid_name, Name, 建议名}`。
+- `beamai_tool:sanitize_name/1`：确定性清洗（非法字符 → `_`，超 64 截断并补 6 位哈希后缀）。
+- `beamai_tool_registry:add/2`（ChatClient `add_tool` 等）不跑 `validate/1`：名字不合规只记
+  `logger:warning` 并给出建议名，照常注册。
+
+## provider 感知的 strict（3.1.0）
+
+工具上写 `strict => true`，或 provider 配置 `strict_tools => true`（工具上的 `strict => false` 优先）时，
+`beamai_llm_tool_adapter` 按 provider 选方言，并带 `"strict": true`：
+
+| Provider | 方言 / 行为 |
+|---|---|
+| OpenAI Chat / Responses | `openai_strict` + `"strict": true` |
+| Anthropic | `anthropic_strict` + `"strict": true` |
+| DeepSeek | 带 strict 时改走 `/beta/chat/completions`（官方要求） |
+| 其他（DashScope、智谱、xAI、OpenRouter、Moonshot、SiliconFlow、Ollama） | 原 schema 发送、不带 strict |
+
+转换失败或超每请求上限（Anthropic：strict 工具 20、可选参数 24、联合类型 16；OpenAI：嵌套 10 层、
+属性 5000、枚举值 1000、字符 120000）时，该工具降级为原 schema、不带 strict，并记 `logger:warning`。
+
+`dialect => openai_strict | anthropic_strict | gemini` 仍可显式强制方言（也在适配器里应用）。
+strict 只影响发给模型的 wire 形态，**运行时校验始终按原 schema 进行**。
+
 ## 执行顺序
 
 `beamai_tool_executor` 的最内层 terminal 在 handler 成功返回后执行：

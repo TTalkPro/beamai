@@ -321,7 +321,9 @@ maybe_add_system(Body, SystemPrompt) -> Body#{<<"system">> => SystemPrompt}.
 
 %% @private 添加工具定义（Anthropic 格式）
 maybe_add_anthropic_tools(Body, #{tools := Tools}) when Tools =/= [] ->
-    Body#{<<"tools">> => beamai_llm_tool_adapter:to_anthropic(Tools)};
+    %% 智谱 Anthropic 兼容形态：不认 strict，也不带 input_examples / wire_extra
+    Body#{<<"tools">> => beamai_llm_tool_adapter:to_anthropic(
+                           Tools, #{strict_supported => false, native_extras => false})};
 maybe_add_anthropic_tools(Body, _) ->
     Body.
 

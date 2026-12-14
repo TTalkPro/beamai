@@ -39,8 +39,20 @@
 new() -> #{}.
 
 %% @doc 注册一个工具（以名称为键，重名覆盖）
+%%
+%% 名字不合 provider 规则（`^[a-zA-Z0-9_-]{1,64}$`，见 beamai_tool:valid_name/1）时
+%% 记一条 warning 并给出建议名，**照常注册**：注册路径历来不跑 beamai_tool:validate/1，
+%% 宽松的 provider（Ollama 等）也认这类名字；装配期要 fail fast 请自己调 validate/1。
 -spec add(t(), beamai_tool:tool_spec()) -> t().
 add(Registry, #{name := Name} = Tool) ->
+    case beamai_tool:valid_name(Name) of
+        true -> ok;
+        false when is_binary(Name) ->
+            logger:warning("tool ~ts: 工具名不合 ^[a-zA-Z0-9_-]{1,64}$，OpenAI / Anthropic 会拒绝；"
+                           "建议改名为 ~ts", [Name, beamai_tool:sanitize_name(Name)]);
+        false ->
+            logger:warning("tool ~tp: 工具名应为 binary", [Name])
+    end,
     Registry#{Name => Tool}.
 
 %% @doc 批量注册

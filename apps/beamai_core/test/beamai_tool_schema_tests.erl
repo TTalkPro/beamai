@@ -294,24 +294,144 @@ invoke_test_() ->
                     beamai_tool:invoke((tool())#{strict_args => false}, #{<<"n">> => <<"x">>}))},
      {"to_tool_spec：input_schema 原样上 wire",
       ?_assertEqual(mcp_schema(), maps:get(parameters, beamai_tool:to_tool_spec(mcp_tool())))},
-     {"to_tool_spec：dialect openai_strict 带 strict 并改写 schema",
+     {"to_tool_spec：不再变换方言，只带标记与原 schema",
       fun() ->
-          Spec = beamai_tool:to_tool_spec((tool())#{dialect => openai_strict}),
+          Spec = beamai_tool:to_tool_spec((tool())#{dialect => openai_strict, strict => true}),
+          ?assertEqual(openai_strict, maps:get(dialect, Spec)),
           ?assertEqual(true, maps:get(strict, Spec)),
-          P = maps:get(parameters, Spec),
-          ?assertEqual(false, maps:get(additionalProperties, P)),
-          ?assertEqual(5, length(maps:get(required, P))),
+          ?assertEqual(beamai_tool_schema:params_to_json_schema(params()), maps:get(parameters, Spec)),
+          %% to_tool_schema（OpenAI）由 dialect 选方言并带 strict
           #{<<"function">> := F} = beamai_tool:to_tool_schema((tool())#{dialect => openai_strict}),
-          ?assertEqual(true, maps:get(<<"strict">>, F))
+          ?assertEqual(true, maps:get(<<"strict">>, F)),
+          P = maps:get(<<"parameters">>, F),
+          ?assertEqual(false, maps:get(additionalProperties, P)),
+          ?assertEqual(5, length(maps:get(required, P)))
       end},
-     {"to_tool_spec：openai_strict 转换失败（open object）原样发、不带 strict",
+     {"to_tool_schema：openai_strict 转换失败（open object）原样发、不带 strict",
       fun() ->
-          T = (mcp_tool())#{dialect => openai_strict,
+          T = (mcp_tool())#{strict => true,
                             input_schema => (mcp_schema())#{<<"additionalProperties">> => true}},
-          Spec = beamai_tool:to_tool_spec(T),
-          ?assertNot(maps:is_key(strict, Spec))
+          #{<<"function">> := F} = beamai_tool:to_tool_schema(T),
+          ?assertNot(maps:is_key(<<"strict">>, F)),
+          ?assertEqual(maps:get(input_schema, T), maps:get(<<"parameters">>, F))
+      end},
+     {"to_tool_schema（Anthropic）：anthropic_strict + strict + input_examples + wire_extra",
+      fun() ->
+          T = (tool())#{strict => true, input_examples => [#{<<"n">> => 2}],
+                        wire_extra => #{anthropic => #{eager_input_streaming => true,
+                                                       name => <<"evil">>},
+                                        openai => #{foo => 1}}},
+          A = beamai_tool:to_tool_schema(T, anthropic),
+          ?assertEqual(true, maps:get(<<"strict">>, A)),
+          ?assertEqual([#{<<"n">> => 2}], maps:get(<<"input_examples">>, A)),
+          ?assertEqual(true, maps:get(<<"eager_input_streaming">>, A)),
+          ?assertEqual(<<"t">>, maps:get(<<"name">>, A)),
+          ?assertNot(maps:is_key(<<"foo">>, A)),
+          S = maps:get(<<"input_schema">>, A),
+          %% required 不铺满；minimum 删掉写进 description
+          ?assertEqual([<<"n">>], maps:get(required, S)),
+          N = maps:get(<<"n">>, maps:get(properties, S)),
+          ?assertNot(maps:is_key(minimum, N)),
+          ?assertEqual(<<"约束：{\"minimum\":1}"/utf8>>, maps:get(description, N)),
+          #{<<"function">> := F} = beamai_tool:to_tool_schema(T, openai),
+          ?assertEqual(1, maps:get(<<"foo">>, F)),
+          ?assertNot(maps:is_key(<<"input_examples">>, F))
       end}
     ].
+
+%%====================================================================
+%% tool_schema_wire：嵌套可选 null、工具名、input_examples、wire_extra
+%%====================================================================
+
+wire_null_test_() ->
+    Tool = #{name => <<"t">>, handler => fun(A) -> {ok, A} end, strict => true,
+             parameters => #{o => #{type => object, required => true,
+                                    properties => #{city => #{type => string, required => true},
+                                                    zip => #{type => string},
+                                                    unit => #{type => string,
+                                                              enum => [<<"c">>, <<"f">>]}}},
+                             u => #{type => string, enum => [<<"c">>, <<"f">>]}}},
+    [{"嵌套可选参数给 null 照常执行（null 原样留给 handler）",
+      fun() ->
+          Args = #{<<"o">> => #{<<"city">> => <<"bj">>, <<"zip">> => null, <<"unit">> => null},
+                   <<"u">> => null},
+          {ok, Got} = beamai_tool:invoke(Tool, Args),
+          ?assertEqual(#{<<"city">> => <<"bj">>, <<"zip">> => null, <<"unit">> => null},
+                       maps:get(<<"o">>, Got)),
+          %% 顶层 null 去掉
+          ?assertNot(maps:is_key(<<"u">>, Got))
+      end},
+     {"必填属性给 null 仍拒",
+      ?_assertMatch({error, #{reason := invalid_tool_args}},
+                    beamai_tool:invoke(Tool, #{<<"o">> => #{<<"city">> => null}}))},
+     {"input_schema 路径（strict 模式之外的 lenient）同样放行嵌套 null",
+      fun() ->
+          M = #{name => <<"m">>, handler => fun(A) -> {ok, A} end,
+                input_schema => beamai_tool_schema:params_to_json_schema(maps:get(parameters, Tool))},
+          ?assertMatch({ok, _}, beamai_tool:invoke(M, #{<<"o">> => #{<<"city">> => <<"x">>,
+                                                                     <<"zip">> => null}}))
+      end},
+     {"json_schema：null_optional 显式开关",
+      fun() ->
+          S = #{<<"type">> => <<"object">>,
+                <<"properties">> => #{<<"a">> => #{<<"type">> => <<"string">>}}},
+          ?assertMatch({error, _}, beamai_json_schema:validate(S, #{<<"a">> => null})),
+          ?assertEqual(ok, beamai_json_schema:validate(S, #{<<"a">> => null},
+                                                       #{null_optional => absent})),
+          ?assertMatch({error, _}, beamai_json_schema:validate(S, #{<<"a">> => null},
+                                                               #{mode => lenient,
+                                                                 null_optional => check}))
+      end},
+     {"anthropic_strict 删掉的约束运行时仍拒（校验按原 schema）",
+      fun() ->
+          T = (tool())#{strict => true},
+          _ = beamai_tool:to_tool_schema(T, anthropic),
+          ?assertMatch({error, #{reason := invalid_tool_args}},
+                       beamai_tool:invoke(T, #{<<"n">> => 0}))
+      end}].
+
+name_test_() ->
+    [?_assert(beamai_tool:valid_name(<<"get_weather-v2">>)),
+     ?_assertNot(beamai_tool:valid_name(<<"github.create issue/v2">>)),
+     ?_assertNot(beamai_tool:valid_name(binary:copy(<<"a">>, 65))),
+     ?_assertNot(beamai_tool:valid_name(<<>>)),
+     ?_assertEqual(<<"a_b_c">>, beamai_tool:sanitize_name(<<"a.b/c">>)),
+     ?_assertEqual(<<"ok">>, beamai_tool:sanitize_name(<<"ok">>)),
+     fun() ->
+         Long = beamai_tool:sanitize_name(binary:copy(<<"x.">>, 50)),
+         ?assertEqual(64, byte_size(Long)),
+         ?assert(beamai_tool:valid_name(Long)),
+         ?assertEqual(Long, beamai_tool:sanitize_name(binary:copy(<<"x.">>, 50)))
+     end,
+     fun() ->
+         Cn = beamai_tool:sanitize_name(<<"查询"/utf8>>),
+         ?assertMatch(<<"tool_", _:6/binary>>, Cn),
+         ?assert(beamai_tool:valid_name(Cn))
+     end,
+     fun() ->
+         Bad = #{name => <<"github.create issue/v2">>, handler => fun(A) -> {ok, A} end},
+         {error, Errs} = beamai_tool:validate(Bad),
+         ?assert(lists:member({invalid_name, <<"github.create issue/v2">>,
+                               <<"github_create_issue_v2">>}, Errs))
+     end].
+
+wire_validate_test_() ->
+    V = fun(Extra) -> beamai_tool:validate(maps:merge(tool(), Extra)) end,
+    [?_assertEqual(ok, V(#{strict => true, input_examples => [#{<<"n">> => 3}],
+                           wire_extra => #{anthropic => #{defer_loading => true}}})),
+     fun() ->
+         {error, [{invalid_input_examples, [{1, Lines}]}]} =
+             V(#{input_examples => [#{<<"n">> => 3}, #{<<"n">> => 0}]}),
+         ?assertMatch([_], Lines)
+     end,
+     ?_assertMatch({error, [{invalid_input_examples, _}]}, V(#{input_examples => [not_a_map]})),
+     ?_assertMatch({error, [{invalid_strict, yes}]}, V(#{strict => yes})),
+     ?_assertMatch({error, [{invalid_wire_extra, _}]}, V(#{wire_extra => #{gemini => #{}}})),
+     ?_assertMatch({error, [{strict_conflict, allowed_callers}]},
+                   V(#{strict => true,
+                       wire_extra => #{anthropic => #{allowed_callers => [<<"code_execution_20260120">>]}}})),
+     ?_assertEqual(ok, V(#{dialect => anthropic_strict}))].
+
 
 %%====================================================================
 %% tool_availability_filter

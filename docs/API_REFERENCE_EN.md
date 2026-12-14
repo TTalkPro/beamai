@@ -283,6 +283,10 @@ AI's split between `ChatClient`, `ToolCallbackResolver`/`ToolDefinition`/`ToolMe
 -spec new(binary(), handler(), map()) -> tool_spec().
 
 -spec validate(tool_spec()) -> ok | {error, [term()]}.
+%% tool names must match ^[a-zA-Z0-9_-]{1,64}$ (OpenAI and Anthropic intersection);
+%% validate/1 reports {invalid_name, Name, Suggested}
+-spec valid_name(term()) -> boolean().
+-spec sanitize_name(binary() | atom() | string()) -> binary().
 
 -spec invoke(tool_spec(), args()) -> tool_result().
 -spec invoke(tool_spec(), args(), beamai_context:t()) -> tool_result().
@@ -330,7 +334,10 @@ AI's split between `ChatClient`, `ToolCallbackResolver`/`ToolDefinition`/`ToolMe
     strict_args => boolean(),
     input_schema => map(),
     args_validator => fun((args()) -> ok | true | false | {error, term()}),
-    dialect => default | openai_strict | gemini,
+    strict => boolean(),
+    dialect => default | openai_strict | anthropic_strict | gemini,
+    input_examples => [map()],
+    wire_extra => #{anthropic => map(), openai => map()},
     return_direct => boolean(),
     filters => [filter_ref()],
     metadata => map()
@@ -396,6 +403,16 @@ AI's split between `ChatClient`, `ToolCallbackResolver`/`ToolDefinition`/`ToolMe
 > `strict_args => false` restores the legacy passthrough. `input_schema` takes precedence over
 > `parameters`, is validated leniently, and is never coerced.
 
+> **3.1.0 provider-aware strict** ([designs/tool_schema_wire.md](../designs/tool_schema_wire.md)):
+> with `strict => true` (or provider config `strict_tools => true`; a tool's `strict => false` wins),
+> `beamai_llm_tool_adapter` picks the dialect per provider: OpenAI Chat / Responses use `openai_strict`,
+> Anthropic uses `anthropic_strict`, both with `"strict": true`; DeepSeek routes strict requests to `/beta`;
+> other providers get the original schema without strict. `dialect` now means "force this dialect" and is
+> applied in the adapter. `to_tool_spec/1` no longer transforms the schema. Tools whose transform fails or
+> that exceed per-request limits fall back to the original schema without strict (`logger:warning`).
+> `input_examples` are sent to Anthropic only (validated by `validate/1`); `wire_extra` is merged into the
+> provider's tool object. Runtime validation always uses the original schema.
+
 ### Tool Parameter Schema: beamai_tool_schema
 
 Single-source projection and runtime preparation for parameter declarations: `parameters`
@@ -418,7 +435,10 @@ the tool. An external `input_schema` is validated leniently instead.
 -spec check_params(map()) -> ok | {error, [term()]}.
 ```
 
-Top-level `null` means "not provided" and receives `default`. Coercion applies only to
+Top-level `null` means "not provided" and receives `default`; a `null` for a non-required
+property at any depth is also treated as absent (`beamai_json_schema` option
+`null_optional => absent`, enabled on both paths), but nested nulls stay in the arguments
+passed to the handler. Coercion applies only to
 top-level parameters: integer, float, number, and boolean accept string forms; string,
 array, and object are not converted deeply. Unknown keys are preserved.
 
@@ -428,13 +448,27 @@ Transforms JSON Schema into a provider wire dialect before advertisement. It doe
 participate in runtime validation.
 
 ```erlang
--spec transform(map(), default | openai_strict | gemini) ->
+-spec transform(map(), default | openai_strict | anthropic_strict | gemini) ->
     {ok, map()} | {error, reason()}.
+
+%% per-request plan used by the adapter: [{WireSchema, Strict}]
+-spec wire([wire_item()], openai | anthropic,
+           #{strict_supported => boolean(), strict_tools => boolean()}) ->
+    [{map(), boolean()}].
 
 -type reason() ::
     {node_budget | depth_limit | recursive_ref | missing_ref | unsupported_ref
-     | malformed | open_object | root_not_object | unknown_profile, term()}.
+     | malformed | open_object | root_not_object | unknown_profile
+     | all_of_conflict | any_of_with_siblings | complex_enum, term()}.
 ```
+
+`openai_strict` additionally adds `null` to optional enums, rewrites optional `const` to
+`anyOf [const, null]`, and strips keywords OpenAI does not support (`not`, `if/then/else`,
+`dependent*`, `patternProperties`, `unevaluated*`, non-allowlisted `format`).
+`anthropic_strict` closes objects without filling `required`, strips numeric bounds, string
+lengths, `minItems`/`maxItems` other than 0/1 and unsupported `pattern`/`format`, and rejects
+`anyOf` beside `type`/`properties` and composite enums. Stripped constraints are appended to the
+node description as a line `约束：{JSON}`.
 
 `default` returns the schema unchanged. `openai_strict` fills `additionalProperties: false`,
 requires every property, makes formerly optional properties nullable, rewrites `oneOf` to
@@ -1458,9 +1492,16 @@ Same shape as the message adapter, but for tool definitions.
 -spec to_provider([tool() | tool_spec()], atom()) -> [map()].
 -spec from_provider([map()], atom()) -> [tool()].
 -spec to_openai([tool() | tool_spec()]) -> [map()].
+-spec to_openai([tool() | tool_spec()], opts()) -> [map()].
+-spec to_openai_responses([tool() | tool_spec()], opts()) -> [map()].
 -spec from_openai([map()]) -> [tool()].
 -spec to_anthropic([tool() | tool_spec()]) -> [map()].
+-spec to_anthropic([tool() | tool_spec()], opts()) -> [map()].
 -spec from_anthropic([map()]) -> [tool()].
+-spec wants_strict([map()], opts()) -> boolean().
+
+-type opts() :: #{strict_supported => boolean(), strict_tools => boolean(),
+                  native_extras => boolean()}.
 ```
 
 ```erlang

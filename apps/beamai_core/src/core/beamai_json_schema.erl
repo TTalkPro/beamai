@@ -37,6 +37,15 @@
 %%%   组合关键字（`anyOf` / `allOf` / `oneOf` / `not`）不断言；不认识的 `type`
 %%%   名放行；非必填属性给 `null` 视同没给。
 %%%
+%%% == 非必填属性给 null（opts 的 `null_optional`）==
+%%%
+%%% - `absent`：**任意层**的非必填属性给 `null` 视同没给（不按类型报错）——
+%%%   OpenAI strict 方言把可选属性改成可空且列进 required，模型按文档会给
+%%%   `"zip": null`，运行时不该因此拒绝（beamai_tool_schema:prepare_args/2 开它）。
+%%% - `check`：按属性 schema 校验 null（strict 模式缺省）。
+%%%
+%%% lenient 模式缺省 `absent`，strict 模式缺省 `check`；显式给出则以它为准。
+%%%
 %%% 两种模式都认 draft-4 的布尔 `exclusiveMinimum` / `exclusiveMaximum`
 %%% （修饰同侧的 `minimum` / `maximum` 为开区间）；约束值本身畸形（`"minimum": "5"`、
 %%% 非法正则）一律忽略那一条。
@@ -69,11 +78,13 @@
 -type error() :: #{path := binary(), keyword := atom(), message := binary(),
                    property => binary()}.
 
-%% opts：max_errors 收集到 N 条即停（缺省收集全部）；mode 见模块文档（缺省 strict）
--type opts() :: #{max_errors => pos_integer(), mode => strict | lenient}.
+%% opts：max_errors 收集到 N 条即停（缺省收集全部）；mode 见模块文档（缺省 strict）；
+%% null_optional 见模块文档（缺省随 mode：lenient ⇒ absent，strict ⇒ check）
+-type opts() :: #{max_errors => pos_integer(), mode => strict | lenient,
+                  null_optional => absent | check}.
 
-%% 内部：错误上限（pos_integer 或 infinity）+ 模式
--type limit() :: {pos_integer() | infinity, strict | lenient}.
+%% 内部：错误上限（pos_integer 或 infinity）+ 模式 + 非必填 null 的处理
+-type limit() :: {pos_integer() | infinity, strict | lenient, absent | check}.
 %% 内部：倒序累积的错误列表
 -type acc() :: [error()].
 
@@ -100,7 +111,13 @@ validate(Schema, Instance) ->
 %% @returns ok 或 {error, 错误列表}
 -spec validate(schema(), term(), opts()) -> ok | {error, [error()]}.
 validate(Schema, Instance, Opts) ->
-    Limit = {maps:get(max_errors, Opts, infinity), maps:get(mode, Opts, strict)},
+    Mode = maps:get(mode, Opts, strict),
+    NullDefault = case Mode of
+                      lenient -> absent;
+                      _ -> check
+                  end,
+    Limit = {maps:get(max_errors, Opts, infinity), Mode,
+             maps:get(null_optional, Opts, NullDefault)},
     %% check/5 内部以 throw 短路（收满 Limit 即抛），此处兜住
     Rev = try check(Schema, Instance, <<"">>, [], Limit)
           catch throw:{halt, Halted} -> Halted
@@ -172,7 +189,7 @@ nullable_null(Schema, null) -> sget(nullable, Schema) =:= {ok, true};
 nullable_null(_Schema, _Instance) -> false.
 
 %% @private lenient：type 里有不认识的类型名（方言 / 笔误）⇒ 不断言
-unknown_type_lenient(Types, {_, lenient}) ->
+unknown_type_lenient(Types, {_, lenient, _}) ->
     lists:any(fun(T) -> not lists:member(T, ?KNOWN_TYPES) end, Types);
 unknown_type_lenient(_Types, _Limit) ->
     false.
@@ -385,8 +402,9 @@ check_properties({ok, Props}, Instance, Path, Acc, Limit, Required) when is_map(
         fun(PropKey, A) ->
             Key = to_bin(PropKey),
             case maps:find(Key, Instance) of
-                {ok, null} when element(2, Limit) =:= lenient ->
-                    %% lenient：非必填属性给 null ≙ 没给（模型常给可选参数填 null）
+                {ok, null} when element(3, Limit) =:= absent ->
+                    %% null_optional => absent：非必填属性给 null ≙ 没给
+                    %% （模型常给可选参数填 null；OpenAI strict 方言下更是标准写法）
                     case lists:member(Key, Required) of
                         true -> check(maps:get(PropKey, Props), null, join(Path, Key), A, Limit);
                         false -> A
@@ -436,7 +454,7 @@ declared_props(Schema) ->
 %%====================================================================
 
 %% @private allOf / anyOf / oneOf / not
-check_combinators(_Schema, _Instance, _Path, Acc, {_, lenient}) ->
+check_combinators(_Schema, _Instance, _Path, Acc, {_, lenient, _}) ->
     %% lenient：组合关键字不断言（对第三方 schema 只忽略、不猜）
     Acc;
 check_combinators(Schema, Instance, Path, Acc0, Limit) ->
@@ -481,8 +499,8 @@ check_not(error, _Instance, _Path, Acc, _Limit) ->
     Acc.
 
 %% @private 组合分支只问"过不过"：上限设 1，首个错误即短路
-valid(Schema, Instance, {_, Mode}) ->
-    try check(Schema, Instance, <<"">>, [], {1, Mode}) of
+valid(Schema, Instance, {_, Mode, NullOpt}) ->
+    try check(Schema, Instance, <<"">>, [], {1, Mode, NullOpt}) of
         [] -> true;
         [_ | _] -> false
     catch
@@ -504,8 +522,8 @@ add(Path, Keyword, Message, Acc, Limit, Extra) ->
     halt_if_full([Extra#{path => Path, keyword => Keyword, message => Message} | Acc], Limit).
 
 %% @private 达到 max_errors 上限则抛出，由 validate/3 兜住
-halt_if_full(Acc, {infinity, _}) -> Acc;
-halt_if_full(Acc, {Limit, _}) when length(Acc) < Limit -> Acc;
+halt_if_full(Acc, {infinity, _, _}) -> Acc;
+halt_if_full(Acc, {Limit, _, _}) when length(Acc) < Limit -> Acc;
 halt_if_full(Acc, _Limit) -> throw({halt, Acc}).
 
 %% @private 渲染单条错误为 `路径: 说明`（根路径显示为 #）

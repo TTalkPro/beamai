@@ -107,12 +107,12 @@ prefix_routes_to_beta_endpoint_test() ->
         #{role => assistant, content => <<"床前明月光，"/utf8>>, prefix => true}
     ]),
     ?assertEqual(<<"/beta/chat/completions">>,
-                 beamai_llm_provider_deepseek:chat_endpoint(Request)).
+                 beamai_llm_provider_deepseek:chat_endpoint(#{}, Request)).
 
 no_prefix_uses_default_endpoint_test() ->
     Request = beamai_chat_request:new([#{role => user, content => <<"hi">>}]),
     ?assertEqual(<<"/chat/completions">>,
-                 beamai_llm_provider_deepseek:chat_endpoint(Request)).
+                 beamai_llm_provider_deepseek:chat_endpoint(#{}, Request)).
 
 prefix_passthrough_in_message_adapter_test() ->
     Messages = [
@@ -235,3 +235,20 @@ extended_finish_reason_test() ->
               {ok, Resp} = beamai_llm_response_parser:from_deepseek(Raw0),
               ?assertEqual(Expected, beamai_chat_response:finish_reason(Resp))
       end, Raws).
+
+%% strict 工具（Beta）只在 beta 端点生效：要 strict 时走 /beta，并带 strict
+strict_tools_route_to_beta_endpoint_test() ->
+    Tool = #{name => <<"f">>, description => <<"d">>, strict => true,
+             parameters => #{type => object, properties => #{a => #{type => string}}}},
+    Request = beamai_chat_request:new([#{role => user, content => <<"hi">>}], #{tools => [Tool]}),
+    ?assertEqual(<<"/beta/chat/completions">>,
+                 beamai_llm_provider_deepseek:chat_endpoint(#{}, Request)),
+    Plain = beamai_chat_request:new([#{role => user, content => <<"hi">>}],
+                                    #{tools => [maps:remove(strict, Tool)]}),
+    ?assertEqual(<<"/chat/completions">>, beamai_llm_provider_deepseek:chat_endpoint(#{}, Plain)),
+    ?assertEqual(<<"/beta/chat/completions">>,
+                 beamai_llm_provider_deepseek:chat_endpoint(#{strict_tools => true}, Plain)),
+    Body = beamai_llm_provider_deepseek:build_request_body(#{}, Request),
+    [#{<<"function">> := F}] = maps:get(<<"tools">>, Body),
+    ?assertEqual(true, maps:get(<<"strict">>, F)),
+    ?assertEqual(false, maps:get(additionalProperties, maps:get(<<"parameters">>, F))).

@@ -12,7 +12,7 @@
 %%%
 %%% == 请求体构建辅助 ==
 %%% - maybe_add_stream/2: 添加流式标志
-%%% - maybe_add_tools/2: 添加 OpenAI 格式工具定义
+%%% - maybe_add_tools/2,3: 添加 OpenAI 格式工具定义（/2 = provider 不认 strict）
 %%% - maybe_add_tool_choice/2: 添加 OpenAI 格式 tool_choice
 %%% - maybe_add_top_p/2: 添加 top_p 参数
 %%% - maybe_add_params/3: 按映射表批量添加可选参数
@@ -70,6 +70,8 @@
     %% 请求体辅助函数
     maybe_add_stream/2,
     maybe_add_tools/2,
+    maybe_add_tools/3,
+    strict_tool_opts/1,
     maybe_add_tool_choice/2,
     maybe_add_top_p/2,
     maybe_add_params/3,
@@ -203,21 +205,36 @@ build_bearer_auth_headers(#{api_key := ApiKey}) ->
 maybe_add_stream(Body, #{stream := true}) -> Body#{<<"stream">> => true};
 maybe_add_stream(Body, _) -> Body.
 
-%% @doc 根据请求参数添加工具定义
+%% @doc 根据请求参数添加工具定义（provider **不认** strict）
 %%
 %% 如果请求中包含非空的 tools 列表，则添加 OpenAI 格式的工具定义。
-%% 同时设置 tool_choice 为 "auto"（如果未指定）。
+%% 同时设置 tool_choice 为 "auto"（如果未指定）。工具的 `strict` 不生效
+%% （原 schema、不带 strict）；强制的 `dialect` 照样变换。认 strict 的 provider
+%% 用 maybe_add_tools/3。
 %%
 %% @param Body 当前请求体 map
 %% @param Request 原始请求参数 map
 %% @returns 更新后的请求体 map
 -spec maybe_add_tools(map(), map()) -> map().
-maybe_add_tools(Body, #{tools := Tools}) when Tools =/= [] ->
-    FormattedTools = beamai_llm_tool_adapter:to_openai(Tools),
+maybe_add_tools(Body, Options) ->
+    maybe_add_tools(Body, Options, #{strict_supported => false}).
+
+%% @doc 根据请求参数添加工具定义（带适配选项，见 beamai_llm_tool_adapter:opts/0）
+%%
+%% 认 strict 的 provider 传 `#{strict_tools => 配置值}`（strict_supported 缺省 true）。
+-spec maybe_add_tools(map(), map(), beamai_llm_tool_adapter:opts()) -> map().
+maybe_add_tools(Body, #{tools := Tools}, AdapterOpts) when Tools =/= [] ->
+    FormattedTools = beamai_llm_tool_adapter:to_openai(Tools, AdapterOpts),
     ToolChoice = maps:get(tool_choice, Body, <<"auto">>),
     Body#{<<"tools">> => FormattedTools, <<"tool_choice">> => ToolChoice};
-maybe_add_tools(Body, _) ->
+maybe_add_tools(Body, _, _AdapterOpts) ->
     Body.
+
+%% @doc provider 配置 → 适配选项（认 strict 的 provider 用）
+-spec strict_tool_opts(map()) -> beamai_llm_tool_adapter:opts().
+strict_tool_opts(Config) ->
+    #{strict_supported => true,
+      strict_tools => maps:get(strict_tools, Config, false) =:= true}.
 
 %% @doc 根据配置添加 top_p 参数
 %%
