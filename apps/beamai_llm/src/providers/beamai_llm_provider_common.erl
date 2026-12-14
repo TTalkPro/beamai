@@ -16,6 +16,9 @@
 %%% - maybe_add_tool_choice/2: 添加 OpenAI 格式 tool_choice
 %%% - maybe_add_top_p/2: 添加 top_p 参数
 %%% - maybe_add_params/3: 按映射表批量添加可选参数
+%%% - maybe_add_stream_options/3: OpenAI 兼容流式缺省带 stream_options.include_usage
+%%% - apply_request_hook/3: 宿主 configure_request 钩子（请求体发出前最后一改）
+%%% - invalid_request/1: body 构建中途判定请求非法（由 http_provider 转成 {error, _}）
 %%%
 %%% == 流式响应累加 ==
 %%% - accumulate_openai_event/2: OpenAI 格式事件累加器
@@ -70,6 +73,11 @@
     maybe_add_tool_choice/2,
     maybe_add_top_p/2,
     maybe_add_params/3,
+    maybe_add_stream_options/3,
+
+    %% 请求体钩子 / 非法请求
+    apply_request_hook/3,
+    invalid_request/1,
 
     %% 流式响应累加
     accumulate_openai_event/2,
@@ -276,6 +284,71 @@ maybe_add_params(Body, Source, Specs) ->
             Value -> B#{JsonKey => Value}
         end
     end, Body, Specs).
+
+%% @doc OpenAI 兼容流式请求的 stream_options（缺省开 include_usage）
+%%
+%% 只在流式请求时写：末块不原生带 usage 的端点也能拿到账（对照 clj-agent / Keelson：
+%% 所有 OpenAI 兼容 provider 缺省都带）。非流式一律不发，严格端点不会被一次性调用
+%% 打 400。Config 可调：
+%%   - `stream_include_usage => false'：不写（部分兼容代理不认该参数）；
+%%   - `stream_options => map()'：原样使用（覆盖缺省；空 map 等同不写）。
+-spec maybe_add_stream_options(map(), map(), map()) -> map().
+maybe_add_stream_options(Body, Config, #{stream := true}) ->
+    case maps:get(stream_options, Config, undefined) of
+        SO when is_map(SO), map_size(SO) =:= 0 ->
+            Body;
+        SO when is_map(SO) ->
+            Body#{<<"stream_options">> => SO};
+        _ ->
+            case maps:get(stream_include_usage, Config, true) of
+                false -> Body;
+                _ -> Body#{<<"stream_options">> => #{<<"include_usage">> => true}}
+            end
+    end;
+maybe_add_stream_options(Body, _Config, _Options) ->
+    Body.
+
+%%====================================================================
+%% 请求体钩子 / 非法请求
+%%====================================================================
+
+%% @doc 宿主对**最终请求体**的最后一改：Config 的 `configure_request'
+%%
+%% 对照 clj-agent `provider.common.request-hook`（Keelson `ConfigureRequest`）：
+%% 思考字段、缓存断点、`stream' 等库生成的键**都已在场**，钩子看得见、删得掉、
+%% 改得了，返回值原样作为请求体发出。用来绕过「某模型收到某个库生成的字段就 400」
+%% 这类问题（Config 只能加不能删）。
+%%
+%% 形状：`fun((Body) -> Body)' 或 `fun((Body, Ctx) -> Body)'，Ctx 为
+%% `#{provider => atom() | undefined, stream => boolean(), model => term()}'。
+%% 同步 / 流式各条路径同一处调用，在发出之前最后一步。
+%%
+%% 返回非 map 或钩子抛错 → `{error, {request_hook_failed, Detail}}'（宿主 bug，
+%% 不重试、不静默发出半截请求体）；没配钩子 → `{ok, Body}' 原样。
+-spec apply_request_hook(map(), map(), map()) -> {ok, map()} | {error, term()}.
+apply_request_hook(Config, Body, Ctx) ->
+    case maps:get(configure_request, Config, undefined) of
+        undefined ->
+            {ok, Body};
+        F when is_function(F, 1); is_function(F, 2) ->
+            try call_hook(F, Body, Ctx) of
+                Out when is_map(Out) -> {ok, Out};
+                Other -> {error, {request_hook_failed, #{returned => Other}}}
+            catch Class:Reason ->
+                {error, {request_hook_failed, #{class => Class, reason => Reason}}}
+            end;
+        Other ->
+            {error, {request_hook_failed, #{not_a_function => Other}}}
+    end.
+
+call_hook(F, Body, _Ctx) when is_function(F, 1) -> F(Body);
+call_hook(F, Body, Ctx) -> F(Body, Ctx).
+
+%% @doc body 构建中途发现请求非法（如缓存 TTL 次序错）：抛出，由
+%% beamai_llm_http_provider 转成 `{error, {invalid_request, Detail}}'（不重试）。
+-spec invalid_request(map()) -> no_return().
+invalid_request(Detail) when is_map(Detail) ->
+    throw({beamai_llm_invalid_request, Detail}).
 
 %%====================================================================
 %% 流式响应累加

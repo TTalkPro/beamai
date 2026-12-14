@@ -19,9 +19,17 @@ supports_tools() -> false.
 supports_streaming() -> false.
 
 chat(Config, _Request) ->
-    case bump(Config) < maps:get(fail_n, Config, 0) of
+    N = bump(Config),
+    case N < maps:get(fail_n, Config, 0) of
         true -> {error, error_of(Config)};
-        false -> {ok, #{content => <<"ok">>, finish_reason => <<"stop">>}}
+        false -> {ok, response(Config, N)}
+    end.
+
+%% @private 带 empty_n 时前 empty_n 次（按总次数计）回空补全
+response(Config, N) ->
+    case N < maps:get(empty_n, Config, 0) of
+        true -> #{content => null, tool_calls => [], finish_reason => complete};
+        false -> #{content => <<"ok">>, finish_reason => <<"stop">>}
     end.
 
 %% 带 events 时回放这些流式事件（用于验证 token 投递），否则按 fail_n 行为失败
@@ -35,9 +43,10 @@ stream_chat(#{events := Events} = Config, _Request, Callback) ->
     lists:foreach(fun(E) -> Callback(E) end, Events),
     {ok, #{content => <<"done">>, finish_reason => <<"stop">>}};
 stream_chat(Config, _Request, _Callback) ->
-    case bump(Config) < maps:get(fail_n, Config, 0) of
+    N = bump(Config),
+    case N < maps:get(fail_n, Config, 0) of
         true -> {error, error_of(Config)};
-        false -> {ok, #{content => <<"ok">>, finish_reason => <<"stop">>}}
+        false -> {ok, response(Config, N)}
     end.
 
 %% @private 记一次真实请求，返回本次之前已发生的次数

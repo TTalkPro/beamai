@@ -15,8 +15,14 @@
 %% 一次。参数三级取值：单次 Opts > provider Config > 框架默认，`max_retries => 0`
 %% 即关闭。
 %%
-%% 流式（`stream_chat/4`）**不重试**：token 已经投递给 sink，重跑会让下游看到重复
-%% 内容；需要容错请在 turn 层重跑整轮。
+%% 流式（`stream_chat/4`）只在第一个流式事件交给回调之前重试：token 已经投递给
+%% sink 后重跑会让下游看到重复内容；需要容错请在 turn 层重跑整轮。
+%%
+%% 单次调用选项递到 provider：Opts 里的模型参数（temperature / max_tokens / top_p /
+%% model / thinking / provider 私有参数…）**盖在 Config 上**再交给 provider——
+%% provider 只读 Config 取这些值，以前单次给的会被静默丢掉（对照 clj-agent
+%% 1a24bdf「config ⊕ per-call options」）。ChatModel / ChatClient 自己消费的键
+%% （重试、回调、tools / tool_choice / stream / context 等，见 ?NON_WIRE_OPTS）不并入。
 
 -behaviour(beamai_chat_behaviour).
 
@@ -35,13 +41,23 @@
 %% Types
 -export_type([config/0, provider/0]).
 
+-export([effective_config/2]).
+
 -ifdef(TEST).
 -export([is_retryable/1, compute_delay/3]).
 -endif.
 
 %% ChatModel 层自己消费的选项：重试是 ChatModel 的职责，不属于 provider 请求参数
 -define(MODEL_LEVEL_OPTS, [max_retries, retry_delay, on_retry, callback_meta,
-                           on_llm_new_token]).
+                           on_llm_new_token, skip_types, retryable, empty_retries,
+                           empty_exhausted]).
+
+%% 不并入 Config 的单次选项：ChatModel 自己的（上面那些）+ 请求本身已经带着的
+%% （tools / tool_choice / stream，provider 从 ChatRequest 读）+ ChatClient 层的
+%% （context / system_prompts / on_raw_event）+ 路由身份（provider / module）
+-define(NON_WIRE_OPTS, ?MODEL_LEVEL_OPTS ++
+            [tools, tool_choice, stream, context, system_prompts, on_raw_event,
+             provider, module, '__llm_config__']).
 
 -type provider() :: openai | openai_responses | anthropic | ollama | zhipu | dashscope |
                     deepseek | xai | moonshot | kimi | openrouter | siliconflow |
@@ -112,10 +128,16 @@ chat(Config, Messages) ->
 %%   max_retries => integer()    - 重试次数（默认 3；0 关闭）
 %%   retry_delay => integer()    - 基础退避 ms（默认 1000；服务端给 Retry-After 时按其建议）
 %%   on_retry => fun(RetryState) - 每次重试前的回调
+%%   skip_types => [ErrorType]   - 这些错误类型不重试（如 [rate_limit]）
+%%   retryable => fun(LlmError) -> boolean() - 覆盖缺省重试判据
+%%   empty_retries => integer()  - 空补全独立补打次数（默认 0）
+%%   empty_exhausted => return | error - 空补全补打耗尽后原样返回（默认）或报错
 %%
-%% 后三项也可写在 provider Config 里作为该 provider 的默认值，单次 Opts 优先。
+%% 重试项也可写在 provider Config 里作为该 provider 的默认值，单次 Opts 优先。
+%% 其余模型参数（temperature / max_tokens / model …）同样单次优先，见 effective_config/2。
 -spec chat(config(), [map()], map()) -> {ok, map()} | {error, term()}.
-chat(Config, Messages, Opts) ->
+chat(Config0, Messages, Opts) ->
+    Config = effective_config(Config0, Opts),
     Module = provider_module(maps:get(provider, Config)),
     Request = build_request(Messages, Opts),
     RequestId = beamai_id:gen_id(<<"req">>),
@@ -143,6 +165,18 @@ chat(Config, Messages, Opts) ->
 build_request(Messages, Opts) ->
     beamai_chat_request:new(Messages, maps:without(?MODEL_LEVEL_OPTS, Opts)).
 
+%% @doc 本次调用实际交给 provider 的 Config：Config ⊕ 单次模型参数
+%%
+%% Opts 里除 ChatModel / ChatClient 自己消费的键（重试与回调、tools / tool_choice /
+%% stream、context / system_prompts / on_raw_event、provider / module）以外的键，
+%% 一律覆盖 Config 同名值——provider 读 Config 取 temperature / max_tokens / model /
+%% thinking / configure_request 等，单次给的才真正生效。
+-spec effective_config(config(), map()) -> config().
+effective_config(Config, Opts) when is_map(Opts) ->
+    maps:merge(Config, maps:without(?NON_WIRE_OPTS, Opts));
+effective_config(Config, _) ->
+    Config.
+
 %% @doc Send streaming chat request
 -spec stream_chat(config(), [map()], fun((term()) -> ok)) ->
     {ok, map()} | {error, term()}.
@@ -156,7 +190,8 @@ stream_chat(Config, Messages, Callback) ->
 %% 投递出去，重跑会让调用方收到重复的 token，此后的错误直接返回。
 -spec stream_chat(config(), [map()], fun((term()) -> ok), map()) ->
     {ok, map()} | {error, term()}.
-stream_chat(Config, Messages, Callback, Opts) ->
+stream_chat(Config0, Messages, Callback, Opts) ->
+    Config = effective_config(Config0, Opts),
     Module = provider_module(maps:get(provider, Config)),
     Request = build_request(Messages, Opts#{stream => true}),
     RequestId = beamai_id:gen_id(<<"req">>),
@@ -236,7 +271,8 @@ wrap_stream_callback(Callback, Opts) ->
 -spec retry_opts_with_telemetry(map(), map(), binary(), map()) ->
     beamai_llm_retry:retry_opts().
 retry_opts_with_telemetry(Config, Opts, RequestId, Meta) ->
-    RetryOpts = beamai_llm_retry:opts(Config, Opts),
+    RetryOpts = (beamai_llm_retry:opts(Config, Opts))#{
+        empty_check => fun beamai_llm_retry:is_empty_completion/1},
     UserCallback = maps:get(on_retry, RetryOpts, undefined),
     RetryOpts#{on_retry =>
         fun(State) ->
@@ -244,6 +280,7 @@ retry_opts_with_telemetry(Config, Opts, RequestId, Meta) ->
             beamai_telemetry:dispatch(
               [beamai, llm, retry],
               #{attempt => maps:get(attempt, State),
+                kind => maps:get(kind, State, error),
                 max_retries => maps:get(max_retries, State),
                 delay_ms => maps:get(delay, State),
                 error_type => beamai_llm_error:type(Error),

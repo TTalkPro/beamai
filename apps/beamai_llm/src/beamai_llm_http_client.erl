@@ -40,6 +40,9 @@
     connect_timeout => pos_integer(),
     %% 流式：整条流的总时限（缺省不限）。到点返回 {request_failed, stream_timeout}
     stream_timeout => pos_integer(),
+    %% 流式：发出请求到第一块正文的上限（缺省不限，只受 timeout 约束）。
+    %% 到点返回 {request_failed, first_byte_timeout}
+    first_byte_timeout => pos_integer(),
     %% 流式：SSE 未完成行的缓冲上限（字节，缺省 ?DEFAULT_MAX_SSE_BUFFER）
     max_sse_buffer => pos_integer(),
     finalizer => stream_finalizer(),
@@ -238,10 +241,7 @@ do_stream_request(Url, Headers, Body, Opts, Callback, Accumulator, Finalizer) ->
                       accumulator => Accumulator,
                       max_buffer => maps:get(max_sse_buffer, Opts, ?DEFAULT_MAX_SSE_BUFFER)}
     }),
-    HttpOpts = case maps:find(stream_timeout, Opts) of
-        {ok, ST} -> HttpOpts0#{stream_timeout => ST};
-        error -> HttpOpts0
-    end,
+    HttpOpts = maps:merge(HttpOpts0, maps:with([stream_timeout, first_byte_timeout], Opts)),
     %% 使用 beamai_http 的流式请求，传入 SSE 处理器
     case beamai_http:stream_request(post, Url, [], StreamBody, HttpOpts, fun sse_chunk_handler/2) of
         {ok, #{error := Reason}} ->
