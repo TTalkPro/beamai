@@ -75,9 +75,19 @@
     serial => boolean(),
     %% sensitive：标记敏感工具，beamai_filters:approval_filter 据此拦截审批。缺省 false。
     sensitive => boolean(),
-    %% strict_args=true 时，执行前按 parameters 生成 JSON Schema 校验入参。
-    %% 缺省 false，保持既有工具零迁移成本；新工具建议开启。
+    %% 参数校验开关（见 beamai_tool_schema）：**缺省开**——执行前按 parameters
+    %% 边界强转（"3" → 3）、补 default、校验，handler 收到的是强转后的参数；
+    %% 有 input_schema 时按外来 schema 放行优先地校验。false 关闭（旧行为：原样透传）。
     strict_args => boolean(),
+    %% 外来 JSON Schema（MCP / 内联工具，binary 或 atom key）：**原样**发给模型，
+    %% 运行时按 lenient（放行优先）校验、不强转。与 parameters 同时给时以它为准。
+    input_schema => map(),
+    %% 作者补充校验：在声明校验通过后、对强转后的参数调用；ok | true 通过，
+    %% {error, 理由（binary 或 binary 列表）} | false 拒绝。只能收紧、不能放宽。
+    args_validator => fun((args()) -> ok | true | false | {error, term()}),
+    %% wire 方言（见 beamai_tool_dialect）：openai_strict 时 to_tool_spec/1 输出 strict 化
+    %% 的 parameters 并带 strict => true；转换失败（open object 等）则原样发、不带 strict。
+    dialect => default | openai_strict | gemini,
     %% 执行权限声明（当前是元数据/审计约定；运行时 filter 可据此拦截）。
     permissions => #{
         filesystem => boolean(),
@@ -130,13 +140,27 @@
 }.
 
 -type param_spec() :: #{
-    type := string | integer | float | boolean | array | object,
+    type := string | integer | float | number | boolean | array | object,
     description => binary(),
     required => boolean(),
     default => term(),
     enum => [term()],
+    const => term(),
+    format => binary(),
+    minimum => number(),
+    maximum => number(),
+    exclusive_minimum => number(),
+    exclusive_maximum => number(),
+    multiple_of => number(),
+    pattern => binary(),
+    min_length => non_neg_integer(),
+    max_length => non_neg_integer(),
+    min_items => non_neg_integer(),
+    max_items => non_neg_integer(),
+    unique_items => boolean(),
     items => param_spec(),
-    properties => parameters_schema()
+    properties => parameters_schema(),
+    additional_properties => boolean() | param_spec()
 }.
 
 -type filter_ref() :: binary() | atom().
@@ -184,7 +208,15 @@ validate(#{name := Name, handler := Handler} = ToolSpec) ->
         validate_permissions(maps:get(permissions, ToolSpec, undefined)),
         validate_optional(maps:get(max_result_bytes, ToolSpec, undefined),
                           fun validate_pos_integer/1, invalid_max_result_bytes),
-        validate_redaction(maps:get(result_redaction, ToolSpec, undefined))
+        validate_redaction(maps:get(result_redaction, ToolSpec, undefined)),
+        beamai_tool_schema:check_params(maps:get(parameters, ToolSpec, undefined)),
+        validate_optional(maps:get(input_schema, ToolSpec, undefined),
+                          fun is_map/1, invalid_input_schema),
+        validate_optional(maps:get(args_validator, ToolSpec, undefined),
+                          fun(F) -> is_function(F, 1) end, invalid_args_validator),
+        validate_optional(maps:get(dialect, ToolSpec, undefined),
+                          fun(D) -> lists:member(D, [default, openai_strict, gemini]) end,
+                          invalid_dialect)
     ]),
     case Errors of
         [] -> ok;
@@ -215,14 +247,17 @@ invoke(ToolSpec, Args) ->
 -spec invoke(tool_spec(), args(), beamai_context:t()) -> tool_result().
 invoke(#{handler := Handler} = ToolSpec, Args, Context) ->
     case validate_args(ToolSpec, Args) of
-        ok ->
+        {ok, Args1} ->
             Timeout = resolve_timeout(ToolSpec, Context),
             {MaxRetries, InitialDelay} = retry_conf(maps:get(retry, ToolSpec, false)),
-            invoke_with_retry(Handler, Args, Context, MaxRetries, InitialDelay, Timeout);
-        {error, Errors} ->
+            invoke_with_retry(Handler, Args1, Context, MaxRetries, InitialDelay, Timeout);
+        {error, #{errors := Lines, message := Msg} = Info} ->
+            %% message 进 beamai_tool_error:message/1，原样回给模型自纠
             {error, #{error_class => semantic,
                       reason => invalid_tool_args,
-                      errors => Errors,
+                      errors => Lines,
+                      message => Msg,
+                      details => maps:get(details, Info, []),
                       stacktrace => []}}
     end.
 
@@ -250,11 +285,33 @@ resolve_timeout(ToolSpec, Context) ->
 %% 返回包含 name、description、parameters（JSON Schema）的中间表示。
 -spec to_tool_spec(tool_spec()) -> map().
 to_tool_spec(ToolSpec) ->
-    #{
+    Params = wire_schema(ToolSpec),
+    Base = #{
         name => maps:get(name, ToolSpec),
         description => maps:get(description, ToolSpec, <<"">>),
-        parameters => build_json_schema(maps:get(parameters, ToolSpec, #{}))
-    }.
+        parameters => Params
+    },
+    case maps:get(dialect, ToolSpec, default) of
+        default ->
+            Base;
+        openai_strict ->
+            case beamai_tool_dialect:transform(Params, openai_strict) of
+                {ok, Strict} -> Base#{parameters => Strict, strict => true};
+                {error, Reason} ->
+                    logger:warning("tool ~ts: openai_strict 转换失败，原样发送：~tp",
+                                   [maps:get(name, ToolSpec), Reason]),
+                    Base
+            end;
+        Dialect ->
+            case beamai_tool_dialect:transform(Params, Dialect) of
+                {ok, Out} -> Base#{parameters => Out};
+                {error, _} -> Base
+            end
+    end.
+
+%% @private 发给模型的参数 schema：外来 input_schema 原样，否则由参数声明投影
+wire_schema(#{input_schema := Schema}) when is_map(Schema) -> Schema;
+wire_schema(ToolSpec) -> beamai_tool_schema:params_to_json_schema(maps:get(parameters, ToolSpec, #{})).
 
 %% @doc 将工具定义转换为 OpenAI 格式的 tool schema（默认格式）
 -spec to_tool_schema(tool_spec()) -> map().
@@ -280,14 +337,18 @@ tool_spec_to_provider(ToolSpec, _) ->
     to_openai_schema(ToolSpec).
 
 %% @private 转换为 OpenAI function calling 格式
-to_openai_schema(#{name := Name, description := Desc, parameters := Params}) ->
+to_openai_schema(#{name := Name, description := Desc, parameters := Params} = Spec) ->
+    Func = #{
+        <<"name">> => Name,
+        <<"description">> => Desc,
+        <<"parameters">> => Params
+    },
     #{
         <<"type">> => <<"function">>,
-        <<"function">> => #{
-            <<"name">> => Name,
-            <<"description">> => Desc,
-            <<"parameters">> => Params
-        }
+        <<"function">> => case Spec of
+                              #{strict := true} -> Func#{<<"strict">> => true};
+                              _ -> Func
+                          end
     }.
 
 %% @private 转换为 Anthropic tool use 格式
@@ -541,17 +602,11 @@ validate_redaction_rule({Pattern, Replacement}) when
     end;
 validate_redaction_rule(_) -> false.
 
-%% @private 执行前的参数 schema 校验
-validate_args(#{strict_args := true} = ToolSpec, Args) when is_map(Args) ->
-    Schema = build_json_schema(maps:get(parameters, ToolSpec, #{})),
-    case beamai_json_schema:validate(Schema, Args) of
-        ok -> ok;
-        {error, Errors} -> {error, Errors}
-    end;
-validate_args(#{strict_args := true}, Args) when not is_map(Args) ->
-    {error, [args_not_object]};
-validate_args(_, _) ->
-    ok.
+%% @private 执行前的参数准备：强转 + 校验（strict_args => false 关闭）
+validate_args(#{strict_args := false}, Args) ->
+    {ok, Args};
+validate_args(ToolSpec, Args) ->
+    beamai_tool_schema:prepare_args(ToolSpec, Args).
 
 apply_redaction(Text, []) ->
     {ok, Text};
@@ -688,53 +743,6 @@ apply_handler({M, F, ExtraArgs}, Args, Context) ->
     catch Class:Reason:Stack ->
         {error, #{class => Class, reason => Reason, stacktrace => Stack}}
     end.
-
-%%====================================================================
-%% 内部函数 - JSON Schema 构建
-%%====================================================================
-
-%% @private 将参数声明转换为 JSON Schema 格式
-build_json_schema(Params) when map_size(Params) =:= 0 ->
-    #{type => object, properties => #{}, required => []};
-build_json_schema(Params) ->
-    Properties = maps:fold(fun(K, Spec, Acc) ->
-        Key = beamai_utils:to_binary(K),
-        Acc#{Key => param_to_json_schema(Spec)}
-    end, #{}, Params),
-    Required = maps:fold(fun(K, #{required := true}, Acc) ->
-        [beamai_utils:to_binary(K) | Acc];
-    (_, _, Acc) ->
-        Acc
-    end, [], Params),
-    #{type => object, properties => Properties, required => Required}.
-
-%% @private 将单个参数 spec 转换为 JSON Schema 属性
-param_to_json_schema(#{type := Type} = Spec) ->
-    Base = #{type => type_to_schema(Type)},
-    OptionalFields = [
-        {description, fun(V) -> #{description => V} end},
-        {enum, fun(V) -> #{enum => V} end},
-        {items, fun(V) -> #{items => param_to_json_schema(V)} end},
-        {properties, fun(V) ->
-            SubSchema = build_json_schema(V),
-            #{properties => maps:get(properties, SubSchema)}
-        end}
-    ],
-    lists:foldl(fun({Key, Transform}, Acc) ->
-        case maps:find(Key, Spec) of
-            {ok, Val} -> maps:merge(Acc, Transform(Val));
-            error -> Acc
-        end
-    end, Base, OptionalFields).
-
-%% @private 内部类型到 JSON Schema 类型的映射
-type_to_schema(string) -> string;
-type_to_schema(integer) -> integer;
-type_to_schema(float) -> number;
-type_to_schema(boolean) -> boolean;
-type_to_schema(array) -> array;
-type_to_schema(object) -> object;
-type_to_schema(Other) -> Other.
 
 %%====================================================================
 %% 内部函数 - tool_call 解析

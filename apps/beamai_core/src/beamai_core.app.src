@@ -29,6 +29,7 @@
         beamai_tool,
         beamai_tool_registry,
         beamai_tool_dialect,
+        beamai_tool_schema,
         beamai_tool_executor,
         beamai_tool_behaviour,
         beamai_context,

@@ -1,0 +1,341 @@
+%%%-------------------------------------------------------------------
+%%% @doc 工具参数 schema 统一（designs/tool_schema_unify.md）测试
+%%%
+%%% 覆盖：参数声明 → JSON Schema 投影（约束 / 嵌套 required）、边界强转、
+%%% 缺省值、外来 input_schema 的放行优先校验、错误消息格式、作者校验器、
+%%% 装配期自检、节点预算、invoke 接线、tool_availability_filter。
+%%% @end
+%%%-------------------------------------------------------------------
+-module(beamai_tool_schema_tests).
+
+-include_lib("eunit/include/eunit.hrl").
+
+%%====================================================================
+%% 投影
+%%====================================================================
+
+projection_test_() ->
+    [
+     {"约束投影到 JSON Schema（camelCase）",
+      fun() ->
+          S = beamai_tool_schema:params_to_json_schema(
+                #{n => #{type => integer, minimum => 1, maximum => 10, required => true},
+                  s => #{type => string, pattern => <<"^a">>, min_length => 2, max_length => 5},
+                  l => #{type => array, items => #{type => string}, min_items => 1}}),
+          #{properties := #{<<"n">> := N, <<"s">> := Str, <<"l">> := L},
+            required := [<<"n">>]} = S,
+          ?assertEqual(#{type => integer, minimum => 1, maximum => 10}, N),
+          ?assertEqual(#{type => string, pattern => <<"^a">>, minLength => 2, maxLength => 5}, Str),
+          ?assertEqual(#{type => array, items => #{type => string}, minItems => 1}, L)
+      end},
+     {"嵌套对象的 required 与 additionalProperties 不再丢",
+      fun() ->
+          S = beamai_tool_schema:params_to_json_schema(
+                #{o => #{type => object, additional_properties => false,
+                         properties => #{city => #{type => string, required => true},
+                                         zip => #{type => string}}}}),
+          #{properties := #{<<"o">> := O}} = S,
+          ?assertEqual([<<"city">>], maps:get(required, O)),
+          ?assertEqual(false, maps:get(additionalProperties, O))
+      end},
+     {"空声明 → 空对象 schema",
+      ?_assertEqual(#{type => object, properties => #{}, required => []},
+                    beamai_tool_schema:params_to_json_schema(#{}))}
+    ].
+
+%%====================================================================
+%% 强转 + 校验（parameters）
+%%====================================================================
+
+params() ->
+    #{n => #{type => integer, required => true, minimum => 1},
+      x => #{type => float},
+      b => #{type => boolean},
+      s => #{type => string},
+      lim => #{type => integer, default => 20}}.
+
+tool() -> #{name => <<"t">>, handler => fun(A) -> {ok, A} end, parameters => params()}.
+
+coercion_test_() ->
+    [
+     {"数字字符串强转成声明类型，handler 收到干净值",
+      fun() ->
+          {ok, A} = beamai_tool_schema:prepare_args(
+                      tool(), #{<<"n">> => <<"3">>, <<"x">> => <<"2.5">>, <<"b">> => <<"TRUE">>}),
+          ?assertEqual(3, maps:get(<<"n">>, A)),
+          ?assertEqual(2.5, maps:get(<<"x">>, A)),
+          ?assertEqual(true, maps:get(<<"b">>, A))
+      end},
+     {"\"3.0\" 与 3.0 收为整数 3；3.5 / \"3.5\" 拒绝",
+      fun() ->
+          ?assertMatch({ok, #{<<"n">> := 3}},
+                       beamai_tool_schema:prepare_args(tool(), #{<<"n">> => <<"3.0">>})),
+          ?assertMatch({ok, #{<<"n">> := 3}},
+                       beamai_tool_schema:prepare_args(tool(), #{<<"n">> => 3.0})),
+          {error, #{errors := [E1]}} = beamai_tool_schema:prepare_args(tool(), #{<<"n">> => 3.5}),
+          ?assertEqual(<<"n: 应为整数（实为 3.5）"/utf8>>, E1),
+          {error, #{errors := [E2]}} = beamai_tool_schema:prepare_args(tool(), #{<<"n">> => <<"3.5">>}),
+          ?assertEqual(<<"n: 应为整数（实为 \"3.5\"）"/utf8>>, E2)
+      end},
+     {"超大整数不溢出（Erlang 大整数）",
+      ?_assertMatch({ok, #{<<"n">> := 100000000000000000000}},
+                    beamai_tool_schema:prepare_args(tool(), #{<<"n">> => <<"100000000000000000000">>}))},
+     {"string 不把数字转成字符串",
+      fun() ->
+          {error, #{errors := [E]}} =
+              beamai_tool_schema:prepare_args(tool(), #{<<"n">> => 1, <<"s">> => 5}),
+          ?assertMatch(<<"s: ", _/binary>>, E)
+      end},
+     {"顶层 null 视同未给，补 default；必需参数给 null 报缺参",
+      fun() ->
+          {ok, A} = beamai_tool_schema:prepare_args(tool(), #{<<"n">> => 1, <<"lim">> => null,
+                                                              <<"s">> => null}),
+          ?assertEqual(20, maps:get(<<"lim">>, A)),
+          ?assertNot(maps:is_key(<<"s">>, A)),
+          {error, #{errors := [E]}} = beamai_tool_schema:prepare_args(tool(), #{<<"n">> => null}),
+          ?assertEqual(<<"缺少必需参数: n"/utf8>>, E)
+      end},
+     {"atom 键调用方：值写回原键，default 跟随 atom 键形",
+      fun() ->
+          {ok, A} = beamai_tool_schema:prepare_args(tool(), #{n => <<"7">>}),
+          ?assertEqual(#{n => 7, lim => 20}, A)
+      end},
+     {"未知键保留",
+      ?_assertMatch({ok, #{<<"extra">> := 1}},
+                    beamai_tool_schema:prepare_args(tool(), #{<<"n">> => 1, <<"extra">> => 1}))},
+     {"强转失败与约束错误一次报全，同一参数不重复报",
+      fun() ->
+          {error, #{errors := Errs, message := Msg}} =
+              beamai_tool_schema:prepare_args(tool(), #{<<"n">> => <<"abc">>, <<"x">> => <<"y">>}),
+          ?assertEqual(2, length(Errs)),
+          ?assertMatch(<<"参数校验失败（2 处）：\n- "/utf8, _/binary>>, Msg)
+      end},
+     {"数值约束作用在强转后的值上",
+      fun() ->
+          {error, #{errors := [E]}} = beamai_tool_schema:prepare_args(tool(), #{<<"n">> => <<"0">>}),
+          ?assertEqual(<<"n: 小于 minimum 1（实为 0）"/utf8>>, E)
+      end},
+     {"参数不是对象",
+      fun() ->
+          {error, #{errors := [E]}} = beamai_tool_schema:prepare_args(tool(), bad),
+          ?assertEqual(<<"参数应为对象（实为 \"bad\"）"/utf8>>, E)
+      end}
+    ].
+
+nested_test_() ->
+    Tool = #{name => <<"t">>, handler => fun(A) -> {ok, A} end,
+             parameters => #{o => #{type => object, required => true,
+                                    additional_properties => false,
+                                    properties => #{city => #{type => string, required => true},
+                                                    tags => #{type => array,
+                                                              items => #{type => integer}}}}}},
+    [
+     {"嵌套缺参用点路径",
+      fun() ->
+          {error, #{errors := [E]}} = beamai_tool_schema:prepare_args(Tool, #{<<"o">> => #{}}),
+          ?assertEqual(<<"缺少必需参数: o.city"/utf8>>, E)
+      end},
+     {"嵌套多余参数",
+      fun() ->
+          {error, #{errors := [E]}} =
+              beamai_tool_schema:prepare_args(Tool, #{<<"o">> => #{<<"city">> => <<"x">>,
+                                                                  <<"zz">> => 1}}),
+          ?assertEqual(<<"多余参数: o.zz"/utf8>>, E)
+      end},
+     {"数组下标路径 + 回显值",
+      fun() ->
+          {error, #{errors := [E]}} =
+              beamai_tool_schema:prepare_args(Tool, #{<<"o">> => #{<<"city">> => <<"x">>,
+                                                                  <<"tags">> => [1, <<"2">>]}}),
+          ?assertMatch(<<"o.tags[1]: ", _/binary>>, E),
+          ?assertNotEqual(nomatch, binary:match(E, <<"（实为 \"2\"）"/utf8>>))
+      end},
+     {"嵌套 atom 键（直接调用方）归一后校验",
+      ?_assertMatch({ok, _}, beamai_tool_schema:prepare_args(Tool, #{o => #{city => <<"x">>}}))}
+    ].
+
+long_value_test() ->
+    Long = binary:copy(<<"啊"/utf8>>, 500),
+    {error, #{errors := [E]}} = beamai_tool_schema:prepare_args(tool(), #{<<"n">> => Long}),
+    ?assertNotEqual(nomatch, binary:match(E, <<"…（共 502 字）"/utf8>>)),
+    ?assert(string:length(E) < 260).
+
+%%====================================================================
+%% 外来 input_schema（lenient）
+%%====================================================================
+
+mcp_schema() ->
+    #{<<"type">> => <<"object">>,
+      <<"properties">> => #{
+          <<"city">> => #{<<"type">> => <<"string">>},
+          <<"days">> => #{<<"type">> => <<"integer">>, <<"minimum">> => 1,
+                          <<"exclusiveMaximum">> => true, <<"maximum">> => 7},
+          <<"unit">> => #{<<"type">> => <<"string">>, <<"enum">> => [<<"c">>, <<"f">>]},
+          <<"loc">> => #{<<"anyOf">> => [#{<<"type">> => <<"string">>},
+                                         #{<<"type">> => <<"integer">>}]},
+          <<"n">> => #{<<"type">> => <<"number">>, <<"minimum">> => <<"5">>},
+          <<"r">> => #{<<"$ref">> => <<"#/$defs/X">>},
+          <<"f">> => #{<<"type">> => <<"file">>}},
+      <<"required">> => [<<"city">>]}.
+
+mcp_tool() -> #{name => <<"m">>, handler => fun(A) -> {ok, A} end, input_schema => mcp_schema()}.
+
+input_schema_test_() ->
+    [
+     {"必需参数（binary 键）通过，handler 收原参数（不强转）",
+      fun() ->
+          Args = #{<<"city">> => <<"bj">>, <<"days">> => 3},
+          ?assertEqual({ok, Args}, beamai_tool_schema:prepare_args(mcp_tool(), Args))
+      end},
+     {"缺必需参数报错",
+      fun() ->
+          {error, #{errors := [E]}} = beamai_tool_schema:prepare_args(mcp_tool(), #{}),
+          ?assertEqual(<<"缺少必需参数: city"/utf8>>, E)
+      end},
+     {"atom 键调用方也认",
+      ?_assertMatch({ok, _}, beamai_tool_schema:prepare_args(mcp_tool(), #{city => <<"bj">>}))},
+     {"draft-4 布尔 exclusiveMaximum：7 被拒、6 通过",
+      fun() ->
+          ?assertMatch({error, _}, beamai_tool_schema:prepare_args(
+                                     mcp_tool(), #{<<"city">> => <<"x">>, <<"days">> => 7})),
+          ?assertMatch({ok, _}, beamai_tool_schema:prepare_args(
+                                  mcp_tool(), #{<<"city">> => <<"x">>, <<"days">> => 6}))
+      end},
+     {"可选属性给 null 视同没给",
+      ?_assertMatch({ok, _}, beamai_tool_schema:prepare_args(
+                               mcp_tool(), #{<<"city">> => <<"x">>, <<"unit">> => null}))},
+     {"anyOf / $ref / 未知 type / 畸形约束一律放行",
+      ?_assertMatch({ok, _}, beamai_tool_schema:prepare_args(
+                               mcp_tool(), #{<<"city">> => <<"x">>, <<"loc">> => true,
+                                             <<"r">> => 42, <<"f">> => [1], <<"n">> => 1}))},
+     {"枚举数值按数值比（1 = 1.0）",
+      fun() ->
+          T = #{name => <<"e">>, handler => fun(A) -> {ok, A} end,
+                input_schema => #{<<"type">> => <<"object">>,
+                                  <<"properties">> => #{<<"k">> => #{<<"enum">> => [1, 2]}}}},
+          ?assertMatch({ok, _}, beamai_tool_schema:prepare_args(T, #{<<"k">> => 1.0}))
+      end},
+     {"超出节点预算的 schema 不校验",
+      fun() ->
+          Deep = lists:foldl(fun(_, Acc) -> #{<<"type">> => <<"object">>,
+                                              <<"properties">> => #{<<"a">> => Acc}} end,
+                             #{<<"type">> => <<"string">>}, lists:seq(1, 60)),
+          ?assertNot(beamai_tool_schema:within_budget(Deep)),
+          T = #{name => <<"d">>, handler => fun(A) -> {ok, A} end,
+                input_schema => Deep#{<<"required">> => [<<"zzz">>]}},
+          ?assertMatch({ok, _}, beamai_tool_schema:prepare_args(T, #{}))
+      end}
+    ].
+
+%%====================================================================
+%% 作者校验器 / 自检 / invoke 接线
+%%====================================================================
+
+author_validator_test_() ->
+    Tool = (tool())#{args_validator =>
+                         fun(#{<<"n">> := N}) when N > 5 -> {error, <<"n 不能大于 5"/utf8>>};
+                            (_) -> ok
+                         end},
+    [
+     {"作者校验器拿到强转后的值",
+      fun() ->
+          {error, #{errors := [E]}} = beamai_tool_schema:prepare_args(Tool, #{<<"n">> => <<"9">>}),
+          ?assertEqual(<<"n 不能大于 5"/utf8>>, E)
+      end},
+     {"声明校验先失败时不跑作者校验器",
+      fun() ->
+          T = (tool())#{args_validator => fun(_) -> error(must_not_run) end},
+          ?assertMatch({error, #{errors := [<<"缺少必需参数: n"/utf8>>]}},
+                       beamai_tool_schema:prepare_args(T, #{}))
+      end},
+     {"作者校验器异常归为校验失败",
+      fun() ->
+          T = (tool())#{args_validator => fun(_) -> error(boom) end},
+          {error, #{errors := [E]}} = beamai_tool_schema:prepare_args(T, #{<<"n">> => 1}),
+          ?assertMatch(<<"参数校验器异常"/utf8, _/binary>>, E)
+      end}
+    ].
+
+check_params_test_() ->
+    [
+     ?_assertEqual([], beamai_tool_schema:check_params(params())),
+     ?_assertMatch([{invalid_param, <<"p">>, {bad_pattern, _}}],
+                   beamai_tool_schema:check_params(#{p => #{type => string, pattern => <<"(">>}})),
+     ?_assertMatch([{invalid_param, <<"o.m">>, {not_a_number, minimum}}],
+                   beamai_tool_schema:check_params(
+                     #{o => #{type => object, properties => #{m => #{type => integer,
+                                                                    minimum => <<"1">>}}}})),
+     {"beamai_tool:validate/1 报出声明错误",
+      fun() ->
+          {error, Errs} = beamai_tool:validate((tool())#{parameters => #{p => #{type => string,
+                                                                              pattern => <<"(">>}},
+                                                         input_schema => bad,
+                                                         dialect => nope}),
+          ?assert(lists:keymember(invalid_param, 1, Errs)),
+          ?assert(lists:member({invalid_input_schema, bad}, Errs)),
+          ?assert(lists:member({invalid_dialect, nope}, Errs))
+      end}
+    ].
+
+invoke_test_() ->
+    [
+     {"invoke 缺省开校验：handler 收到强转值",
+      ?_assertEqual({ok, #{<<"n">> => 3, <<"lim">> => 20}},
+                    beamai_tool:invoke(tool(), #{<<"n">> => <<"3">>}))},
+     {"校验失败：semantic 错误，message 进 beamai_tool_error:message/1",
+      fun() ->
+          {error, Reason} = beamai_tool:invoke(tool(), #{}),
+          ?assertEqual(semantic, beamai_tool_error:classify(Reason)),
+          ?assertEqual(<<"参数校验失败（1 处）：缺少必需参数: n"/utf8>>,
+                       beamai_tool_error:message(Reason))
+      end},
+     {"strict_args => false 关闭：原样透传",
+      ?_assertEqual({ok, #{<<"n">> => <<"x">>}},
+                    beamai_tool:invoke((tool())#{strict_args => false}, #{<<"n">> => <<"x">>}))},
+     {"to_tool_spec：input_schema 原样上 wire",
+      ?_assertEqual(mcp_schema(), maps:get(parameters, beamai_tool:to_tool_spec(mcp_tool())))},
+     {"to_tool_spec：dialect openai_strict 带 strict 并改写 schema",
+      fun() ->
+          Spec = beamai_tool:to_tool_spec((tool())#{dialect => openai_strict}),
+          ?assertEqual(true, maps:get(strict, Spec)),
+          P = maps:get(parameters, Spec),
+          ?assertEqual(false, maps:get(additionalProperties, P)),
+          ?assertEqual(5, length(maps:get(required, P))),
+          #{<<"function">> := F} = beamai_tool:to_tool_schema((tool())#{dialect => openai_strict}),
+          ?assertEqual(true, maps:get(<<"strict">>, F))
+      end},
+     {"to_tool_spec：openai_strict 转换失败（open object）原样发、不带 strict",
+      fun() ->
+          T = (mcp_tool())#{dialect => openai_strict,
+                            input_schema => (mcp_schema())#{<<"additionalProperties">> => true}},
+          Spec = beamai_tool:to_tool_spec(T),
+          ?assertNot(maps:is_key(strict, Spec))
+      end}
+    ].
+
+%%====================================================================
+%% tool_availability_filter
+%%====================================================================
+
+availability_test_() ->
+    F = beamai_filters:tool_availability_filter(
+          fun(<<"down">>) -> false;
+             (<<"boom">>) -> error(crash);
+             (_) -> true
+          end),
+    Around = beamai_filter:hook(F, around_chat),
+    Run = fun(Opts) ->
+                  Around(#{messages => [], opts => Opts}, #{}, fun(R) -> R end)
+          end,
+    [
+     {"不可用的工具本轮不广播；谓词异常按可用",
+      fun() ->
+          #{opts := #{tools := Kept}} =
+              Run(#{tools => [#{name => <<"up">>}, #{name => <<"down">>},
+                              #{<<"name">> => <<"boom">>},
+                              #{<<"function">> => #{<<"name">> => <<"down">>}}]}),
+          ?assertEqual([#{name => <<"up">>}, #{<<"name">> => <<"boom">>}], Kept)
+      end},
+     {"没有 tools 时原样",
+      ?_assertEqual(#{messages => [], opts => #{}}, Run(#{}))}
+    ].

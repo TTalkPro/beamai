@@ -342,3 +342,48 @@ required_error_names_field_test() ->
           required => [<<"age">>]},
     {error, Es} = beamai_json_schema:validate(S, #{}),
     ?assertNotEqual(nomatch, binary:match(beamai_json_schema:error_message(Es), <<"age">>)).
+
+%%====================================================================
+%% draft-4 布尔 exclusive* 与 lenient 模式（designs/tool_schema_unify.md）
+%%====================================================================
+
+draft4_exclusive_test_() ->
+    S = #{<<"type">> => <<"number">>, <<"minimum">> => 1, <<"exclusiveMinimum">> => true,
+          <<"maximum">> => 5, <<"exclusiveMaximum">> => false},
+    [?_assertMatch({error, [#{keyword := exclusiveMinimum}]}, beamai_json_schema:validate(S, 1)),
+     ?_assertEqual(ok, beamai_json_schema:validate(S, 1.5)),
+     ?_assertEqual(ok, beamai_json_schema:validate(S, 5)),
+     ?_assertMatch({error, [#{keyword := maximum}]}, beamai_json_schema:validate(S, 6))].
+
+lenient_test_() ->
+    L = #{mode => lenient},
+    Obj = #{<<"type">> => <<"object">>,
+            <<"properties">> => #{<<"a">> => #{<<"type">> => <<"string">>},
+                                  <<"b">> => #{<<"type">> => <<"string">>}},
+            <<"required">> => [<<"a">>]},
+    [{"组合关键字 strict 断言、lenient 放行",
+      fun() ->
+          S = #{<<"anyOf">> => [#{<<"type">> => <<"string">>}]},
+          ?assertMatch({error, _}, beamai_json_schema:validate(S, 1)),
+          ?assertEqual(ok, beamai_json_schema:validate(S, 1, L))
+      end},
+     {"不认识的 type 名 lenient 放行",
+      fun() ->
+          S = #{<<"type">> => <<"file">>},
+          ?assertMatch({error, _}, beamai_json_schema:validate(S, 1)),
+          ?assertEqual(ok, beamai_json_schema:validate(S, 1, L))
+      end},
+     {"可选属性 null：lenient 放行、strict 报错；必填属性 null 两种模式都报",
+      fun() ->
+          ?assertEqual(ok, beamai_json_schema:validate(Obj, #{<<"a">> => <<"x">>, <<"b">> => null}, L)),
+          ?assertMatch({error, _}, beamai_json_schema:validate(Obj, #{<<"a">> => <<"x">>, <<"b">> => null})),
+          ?assertMatch({error, _}, beamai_json_schema:validate(Obj, #{<<"a">> => null}, L))
+      end},
+     {"required / additionalProperties 错误带 property",
+      fun() ->
+          {error, [E]} = beamai_json_schema:validate(Obj, #{}),
+          ?assertEqual(<<"a">>, maps:get(property, E)),
+          {error, [E2]} = beamai_json_schema:validate(Obj#{<<"additionalProperties">> => false},
+                                                      #{<<"a">> => <<"x">>, <<"z">> => 1}),
+          ?assertEqual(<<"z">>, maps:get(property, E2))
+      end}].

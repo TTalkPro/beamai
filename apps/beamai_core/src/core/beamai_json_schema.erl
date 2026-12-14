@@ -29,6 +29,18 @@
 %%% `integer` vs `number` 按 DRAFT 2020-12：Erlang 整数同时满足两者；浮点满足
 %%% `number`，仅当小数部分为零（如 `1.0`）才满足 `integer`。
 %%%
+%%% == 两种模式（opts 的 `mode`）==
+%%%
+%%% - `strict`（缺省）：按上表断言，结构化输出校验用它。
+%%% - `lenient`：**放行优先（fail-open）**，给外来 schema（MCP / 内联工具的
+%%%   `input_schema`）用——宁可漏校验，不可误拒合法调用：
+%%%   组合关键字（`anyOf` / `allOf` / `oneOf` / `not`）不断言；不认识的 `type`
+%%%   名放行；非必填属性给 `null` 视同没给。
+%%%
+%%% 两种模式都认 draft-4 的布尔 `exclusiveMinimum` / `exclusiveMaximum`
+%%% （修饰同侧的 `minimum` / `maximum` 为开区间）；约束值本身畸形（`"minimum": "5"`、
+%%% 非法正则）一律忽略那一条。
+%%%
 %%% == 明确不实现（静默忽略，不报错）==
 %%%
 %%% `$ref`、`$defs`、`dependentSchemas`、`patternProperties`、`if`/`then`/`else`、
@@ -38,6 +50,9 @@
 %%% @end
 %%%-------------------------------------------------------------------
 -module(beamai_json_schema).
+
+-define(KNOWN_TYPES, [<<"object">>, <<"array">>, <<"string">>, <<"boolean">>,
+                      <<"null">>, <<"number">>, <<"integer">>]).
 
 %% API
 -export([validate/2, validate/3]).
@@ -50,13 +65,15 @@
 -type schema() :: map() | boolean().
 
 %% error：path 为 JSON Pointer 形态（根为 `<<"">>`，如 `<<"/items/0/name">>`）
--type error() :: #{path := binary(), keyword := atom(), message := binary()}.
+%% `required` / `additionalProperties` 错误另带 `property`（缺失 / 多余的属性名）。
+-type error() :: #{path := binary(), keyword := atom(), message := binary(),
+                   property => binary()}.
 
-%% opts：max_errors 收集到 N 条即停（缺省收集全部）
--type opts() :: #{max_errors => pos_integer()}.
+%% opts：max_errors 收集到 N 条即停（缺省收集全部）；mode 见模块文档（缺省 strict）
+-type opts() :: #{max_errors => pos_integer(), mode => strict | lenient}.
 
-%% 内部：错误上限（pos_integer 或 infinity）
--type limit() :: pos_integer() | infinity.
+%% 内部：错误上限（pos_integer 或 infinity）+ 模式
+-type limit() :: {pos_integer() | infinity, strict | lenient}.
 %% 内部：倒序累积的错误列表
 -type acc() :: [error()].
 
@@ -83,7 +100,7 @@ validate(Schema, Instance) ->
 %% @returns ok 或 {error, 错误列表}
 -spec validate(schema(), term(), opts()) -> ok | {error, [error()]}.
 validate(Schema, Instance, Opts) ->
-    Limit = maps:get(max_errors, Opts, infinity),
+    Limit = {maps:get(max_errors, Opts, infinity), maps:get(mode, Opts, strict)},
     %% check/5 内部以 throw 短路（收满 Limit 即抛），此处兜住
     Rev = try check(Schema, Instance, <<"">>, [], Limit)
           catch throw:{halt, Halted} -> Halted
@@ -138,7 +155,9 @@ check_type(Schema, Instance, Path, Acc, Limit) ->
             Acc;
         {ok, Type} ->
             Types = [to_bin(T) || T <- listify(Type)],
-            case type_matches_any(Types, Instance) orelse nullable_null(Schema, Instance) of
+            case type_matches_any(Types, Instance)
+                 orelse nullable_null(Schema, Instance)
+                 orelse unknown_type_lenient(Types, Limit) of
                 true ->
                     Acc;
                 false ->
@@ -151,6 +170,12 @@ check_type(Schema, Instance, Path, Acc, Limit) ->
 %% @private nullable => true 时 null 恒合法（部分生成器用它表达可空）
 nullable_null(Schema, null) -> sget(nullable, Schema) =:= {ok, true};
 nullable_null(_Schema, _Instance) -> false.
+
+%% @private lenient：type 里有不认识的类型名（方言 / 笔误）⇒ 不断言
+unknown_type_lenient(Types, {_, lenient}) ->
+    lists:any(fun(T) -> not lists:member(T, ?KNOWN_TYPES) end, Types);
+unknown_type_lenient(_Types, _Limit) ->
+    false.
 
 %% @private 类型联合：命中任一即可
 type_matches_any(Types, Instance) ->
@@ -211,18 +236,27 @@ check_const(Schema, Instance, Path, Acc, Limit) ->
 
 %% @private 数值约束（非数值实例跳过，交由 type 报错）
 check_number(Schema, Instance, Path, Acc0, Limit) when is_number(Instance) ->
-    Acc1 = bound(sget(minimum, Schema), Instance, fun(V, M) -> V >= M end,
+    %% draft-4：exclusiveMinimum / exclusiveMaximum 是**布尔**，修饰同侧边界为开区间；
+    %% draft-6 起才是数字。布尔 true ⇒ 那一侧的 minimum / maximum 改按开区间比
+    {Min, XMin} = exclusive_pair(sget(minimum, Schema), sget(exclusiveMinimum, Schema)),
+    {Max, XMax} = exclusive_pair(sget(maximum, Schema), sget(exclusiveMaximum, Schema)),
+    Acc1 = bound(Min, Instance, fun(V, M) -> V >= M end,
                  minimum, <<"小于 minimum"/utf8>>, Path, Acc0, Limit),
-    Acc2 = bound(sget(maximum, Schema), Instance, fun(V, M) -> V =< M end,
+    Acc2 = bound(Max, Instance, fun(V, M) -> V =< M end,
                  maximum, <<"大于 maximum"/utf8>>, Path, Acc1, Limit),
-    Acc3 = bound(sget(exclusiveMinimum, Schema), Instance, fun(V, M) -> V > M end,
+    Acc3 = bound(XMin, Instance, fun(V, M) -> V > M end,
                  exclusiveMinimum, <<"不大于 exclusiveMinimum"/utf8>>, Path, Acc2, Limit),
-    Acc4 = bound(sget(exclusiveMaximum, Schema), Instance, fun(V, M) -> V < M end,
+    Acc4 = bound(XMax, Instance, fun(V, M) -> V < M end,
                  exclusiveMaximum, <<"不小于 exclusiveMaximum"/utf8>>, Path, Acc3, Limit),
     bound(sget(multipleOf, Schema), Instance, fun multiple_of/2,
           multipleOf, <<"不是 multipleOf 的整数倍"/utf8>>, Path, Acc4, Limit);
 check_number(_Schema, _Instance, _Path, Acc, _Limit) ->
     Acc.
+
+%% @private {闭区间边界, 开区间边界}：draft-4 布尔修饰 → 把边界挪到开区间一侧
+exclusive_pair(Bound, {ok, true}) -> {error, Bound};
+exclusive_pair(Bound, {ok, false}) -> {Bound, error};
+exclusive_pair(Bound, Exclusive) -> {Bound, Exclusive}.
 
 %% @private 单条数值约束判定：关键字缺失或取值非数值则跳过
 bound({ok, Limit0}, Value, Pred, Keyword, Msg, Path, Acc, Limit) when is_number(Limit0) ->
@@ -321,7 +355,11 @@ check_items(error, _Instance, _Path, Acc, _Limit) ->
 %% @private 对象约束（非 map 实例跳过，交由 type 报错）
 check_object(Schema, Instance, Path, Acc0, Limit) when is_map(Instance) ->
     Acc1 = check_required(sget(required, Schema), Instance, Path, Acc0, Limit),
-    Acc2 = check_properties(sget(properties, Schema), Instance, Path, Acc1, Limit),
+    Required = case sget(required, Schema) of
+                   {ok, Rs} when is_list(Rs) -> [to_bin(R) || R <- Rs];
+                   _ -> []
+               end,
+    Acc2 = check_properties(sget(properties, Schema), Instance, Path, Acc1, Limit, Required),
     check_additional(Schema, Instance, Path, Acc2, Limit);
 check_object(_Schema, _Instance, _Path, Acc, _Limit) ->
     Acc.
@@ -333,26 +371,33 @@ check_required({ok, Names}, Instance, Path, Acc, Limit) when is_list(Names) ->
             Key = to_bin(Name),
             case maps:is_key(Key, Instance) of
                 true -> A;
-                false -> add(Path, required, <<"缺少必填属性 "/utf8, Key/binary>>, A, Limit)
+                false -> add(Path, required, <<"缺少必填属性 "/utf8, Key/binary>>, A, Limit,
+                             #{property => Key})
             end
         end, Acc, Names);
 check_required(_Other, _Instance, _Path, Acc, _Limit) ->
     Acc.
 
 %% @private properties：仅校验实例中实际出现的属性（缺失由 required 管）
-check_properties({ok, Props}, Instance, Path, Acc, Limit) when is_map(Props) ->
+check_properties({ok, Props}, Instance, Path, Acc, Limit, Required) when is_map(Props) ->
     %% 按键排序遍历，保证多错误的报告次序稳定
     lists:foldl(
         fun(PropKey, A) ->
             Key = to_bin(PropKey),
             case maps:find(Key, Instance) of
+                {ok, null} when element(2, Limit) =:= lenient ->
+                    %% lenient：非必填属性给 null ≙ 没给（模型常给可选参数填 null）
+                    case lists:member(Key, Required) of
+                        true -> check(maps:get(PropKey, Props), null, join(Path, Key), A, Limit);
+                        false -> A
+                    end;
                 {ok, Value} ->
                     check(maps:get(PropKey, Props), Value, join(Path, Key), A, Limit);
                 error ->
                     A
             end
         end, Acc, lists:sort(maps:keys(Props)));
-check_properties(_Other, _Instance, _Path, Acc, _Limit) ->
+check_properties(_Other, _Instance, _Path, Acc, _Limit, _Required) ->
     Acc.
 
 %% @private additionalProperties：false 则多余键报错；schema 则校验多余键的值
@@ -374,7 +419,8 @@ check_additional(Schema, Instance, Path, Acc, Limit) ->
 
 %% @private 单个多余键：false → 报错；否则按子 schema 校验
 additional_one(false, Key, _Instance, Path, Acc, Limit) ->
-    add(Path, additionalProperties, <<"不允许的额外属性 "/utf8, Key/binary>>, Acc, Limit);
+    add(Path, additionalProperties, <<"不允许的额外属性 "/utf8, Key/binary>>, Acc, Limit,
+        #{property => Key});
 additional_one(APSchema, Key, Instance, Path, Acc, Limit) ->
     check(APSchema, maps:get(Key, Instance), join(Path, Key), Acc, Limit).
 
@@ -390,6 +436,9 @@ declared_props(Schema) ->
 %%====================================================================
 
 %% @private allOf / anyOf / oneOf / not
+check_combinators(_Schema, _Instance, _Path, Acc, {_, lenient}) ->
+    %% lenient：组合关键字不断言（对第三方 schema 只忽略、不猜）
+    Acc;
 check_combinators(Schema, Instance, Path, Acc0, Limit) ->
     Acc1 = check_all_of(sget(allOf, Schema), Instance, Path, Acc0, Limit),
     Acc2 = check_any_of(sget(anyOf, Schema), Instance, Path, Acc1, Limit),
@@ -404,7 +453,7 @@ check_all_of(_Other, _Instance, _Path, Acc, _Limit) ->
 
 %% @private anyOf：至少一个分支通过
 check_any_of({ok, Schemas}, Instance, Path, Acc, Limit) when is_list(Schemas) ->
-    case lists:any(fun(S) -> valid(S, Instance) end, Schemas) of
+    case lists:any(fun(S) -> valid(S, Instance, Limit) end, Schemas) of
         true -> Acc;
         false -> add(Path, anyOf, <<"不满足 anyOf 的任一分支"/utf8>>, Acc, Limit)
     end;
@@ -413,7 +462,7 @@ check_any_of(_Other, _Instance, _Path, Acc, _Limit) ->
 
 %% @private oneOf：恰好一个分支通过
 check_one_of({ok, Schemas}, Instance, Path, Acc, Limit) when is_list(Schemas) ->
-    case length([S || S <- Schemas, valid(S, Instance)]) of
+    case length([S || S <- Schemas, valid(S, Instance, Limit)]) of
         1 -> Acc;
         N -> add(Path, oneOf,
                  <<"oneOf 须恰好命中 1 个分支，实际命中 "/utf8,
@@ -424,7 +473,7 @@ check_one_of(_Other, _Instance, _Path, Acc, _Limit) ->
 
 %% @private not：子 schema 必须不通过
 check_not({ok, Sub}, Instance, Path, Acc, Limit) ->
-    case valid(Sub, Instance) of
+    case valid(Sub, Instance, Limit) of
         true -> add(Path, 'not', <<"不应满足 not 指定的 schema"/utf8>>, Acc, Limit);
         false -> Acc
     end;
@@ -432,8 +481,8 @@ check_not(error, _Instance, _Path, Acc, _Limit) ->
     Acc.
 
 %% @private 组合分支只问"过不过"：上限设 1，首个错误即短路
-valid(Schema, Instance) ->
-    try check(Schema, Instance, <<"">>, [], 1) of
+valid(Schema, Instance, {_, Mode}) ->
+    try check(Schema, Instance, <<"">>, [], {1, Mode}) of
         [] -> true;
         [_ | _] -> false
     catch
@@ -447,11 +496,16 @@ valid(Schema, Instance) ->
 %% @private 追加一条错误（倒序累积），收满 Limit 即 throw 短路
 -spec add(binary(), atom(), binary(), acc(), limit()) -> acc().
 add(Path, Keyword, Message, Acc, Limit) ->
-    halt_if_full([#{path => Path, keyword => Keyword, message => Message} | Acc], Limit).
+    add(Path, Keyword, Message, Acc, Limit, #{}).
+
+%% @private 同上，带附加字段（如 property）
+-spec add(binary(), atom(), binary(), acc(), limit(), map()) -> acc().
+add(Path, Keyword, Message, Acc, Limit, Extra) ->
+    halt_if_full([Extra#{path => Path, keyword => Keyword, message => Message} | Acc], Limit).
 
 %% @private 达到 max_errors 上限则抛出，由 validate/3 兜住
-halt_if_full(Acc, infinity) -> Acc;
-halt_if_full(Acc, Limit) when length(Acc) < Limit -> Acc;
+halt_if_full(Acc, {infinity, _}) -> Acc;
+halt_if_full(Acc, {Limit, _}) when length(Acc) < Limit -> Acc;
 halt_if_full(Acc, _Limit) -> throw({halt, Acc}).
 
 %% @private 渲染单条错误为 `路径: 说明`（根路径显示为 #）

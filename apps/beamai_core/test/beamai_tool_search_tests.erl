@@ -198,10 +198,19 @@ search_tool_respects_max_results_test() ->
     Names = search(#{max_results => 2}, <<"email file sql weather invoice">>),
     ?assert(length(Names) =< 2).
 
-%% query 缺失：返回空，不崩（模型给的参数不可信）
+%% query 缺失：参数校验（缺省开）在执行前拦下，回给模型「缺少必需参数: query」，不崩
 search_tool_missing_query_test() ->
     {SearchTool, _} = beamai_tool_search:new(tools(), #{}),
     K = beamai_chat_client:add_tool(beamai_chat_client:new(), SearchTool),
+    {error, Reason} = beamai_tool_executor:invoke(K, <<"tool_search">>, #{},
+                                                  beamai_context:new()),
+    ?assertMatch(#{reason := invalid_tool_args,
+                   errors := [<<"缺少必需参数: query"/utf8>>]}, Reason).
+
+%% 关掉参数校验时：handler 自己兜底，query 缺失返回空
+search_tool_missing_query_unvalidated_test() ->
+    {SearchTool, _} = beamai_tool_search:new(tools(), #{}),
+    K = beamai_chat_client:add_tool(beamai_chat_client:new(), SearchTool#{strict_args => false}),
     ?assertMatch({ok, [], _},
                  beamai_tool_executor:invoke(K, <<"tool_search">>, #{},
                                            beamai_context:new())).

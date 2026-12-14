@@ -32,10 +32,10 @@ strict_args_test_() ->
           Tool = strict_tool(fun(_Args) -> {ok, must_not_run} end),
           {error, Reason} = beamai_tool:invoke(Tool, bad),
           ?assertMatch(#{reason := invalid_tool_args,
-                         errors := [args_not_object]}, Reason)
+                         errors := [<<"参数应为对象"/utf8, _/binary>>]}, Reason)
       end},
 
-     {"未声明 strict_args 的工具保持旧行为",
+     {"未声明 strict_args 的无参工具照常执行（校验缺省开）",
       fun() ->
           Tool = beamai_tool:new(<<"legacy">>, fun(_Args) -> {ok, ok} end),
           ?assertEqual(ok, beamai_tool:validate(Tool)),
