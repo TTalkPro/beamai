@@ -192,12 +192,18 @@ api_mode(Config) -> maps:get(api_mode, Config, openai).
 async_chat(Config, Request) ->
     Url = build_url(Config, ?ZHIPU_ASYNC_ENDPOINT),
     Headers = build_headers(Config),
-    Body = build_openai_request_body(Config, Request),
     Opts = build_request_opts(Config),
-    case beamai_llm_http_client:request(Url, Headers, Body, Opts) of
-        {ok, #{<<"id">> := TaskId}} -> {ok, TaskId};
-        {ok, Response} -> {error, {unexpected_response, Response}};
-        Error -> Error
+    case beamai_llm_provider_common:apply_request_hook(
+           Config, build_openai_request_body(Config, Request),
+           #{provider => zhipu, stream => false, model => maps:get(model, Config, undefined)}) of
+        {ok, Body} ->
+            case beamai_llm_http_client:request(Url, Headers, Body, Opts) of
+                {ok, #{<<"id">> := TaskId}} -> {ok, TaskId};
+                {ok, Response} -> {error, {unexpected_response, Response}};
+                Error -> Error
+            end;
+        {error, _} = HookError ->
+            HookError
     end.
 
 %% @doc 获取异步任务结果
@@ -290,7 +296,8 @@ build_openai_request_body(Config, Request) ->
     ?BUILD_BODY_PIPELINE(Base, [
         fun(B) -> beamai_llm_provider_common:maybe_add_stream(B, beamai_chat_request:options(Request)) end,
         fun(B) -> beamai_llm_provider_common:maybe_add_tools(B, beamai_chat_request:options(Request)) end,
-        fun(B) -> beamai_llm_provider_common:maybe_add_top_p(B, Config) end
+        fun(B) -> beamai_llm_provider_common:maybe_add_top_p(B, Config) end,
+        fun(B) -> beamai_llm_provider_common:maybe_add_stream_options(B, Config, beamai_chat_request:options(Request)) end
     ]).
 
 %% @private 构建 Anthropic 兼容模式请求体

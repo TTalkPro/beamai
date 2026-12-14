@@ -152,7 +152,7 @@ build_request_body(Config, Request) ->
         fun(B) -> beamai_llm_provider_common:maybe_add_tools(B, beamai_chat_request:options(Request)) end,
         fun(B) -> beamai_llm_provider_common:maybe_add_tool_choice(B, beamai_chat_request:options(Request)) end,
         fun(B) -> beamai_llm_provider_common:maybe_add_stream(B, beamai_chat_request:options(Request)) end,
-        fun(B) -> maybe_add_stream_options(B, Config, beamai_chat_request:options(Request)) end
+        fun(B) -> beamai_llm_provider_common:maybe_add_stream_options(B, Config, beamai_chat_request:options(Request)) end
     ]).
 
 %% @private 添加推理强度（模型不支持时静默剔除）
@@ -177,11 +177,3 @@ supports_reasoning_effort(Model) when is_binary(Model) ->
 supports_reasoning_effort(_) ->
     true.
 
-%% @private 流式模式下添加 stream_options（默认开启 include_usage）
-maybe_add_stream_options(Body, Config, #{stream := true}) ->
-    case maps:get(stream_include_usage, Config, true) of
-        true -> Body#{<<"stream_options">> => #{<<"include_usage">> => true}};
-        false -> Body
-    end;
-maybe_add_stream_options(Body, _Config, _Request) ->
-    Body.

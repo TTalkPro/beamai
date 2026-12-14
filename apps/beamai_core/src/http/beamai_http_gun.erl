@@ -101,12 +101,16 @@ stream_request(Method, Url, Headers, Body, Opts, Handler) ->
     FwdHeaders = maps:get(forward_headers, Opts, false),
     %% timeout 是两条消息之间的空闲超时；stream_timeout 是整条流的总时限
     %% （缺省 infinity）。服务端慢慢挤数据时只有后者能让流结束。
+    %% first_byte_timeout（缺省不限）是发出请求到第一块正文的上限：响应头来了
+    %% 正文迟迟不来（推理模型排队、网关挂住）时尽早失败，到点返回 first_byte_timeout。
     Deadline = deadline(maps:get(stream_timeout, Opts, infinity)),
+    FirstByte = deadline(maps:get(first_byte_timeout, Opts, infinity)),
 
     case request_async(Method, Url, Headers, Body, Opts) of
         {ok, ConnPid, StreamRef, PoolName} ->
             S = #{conn => ConnPid, ref => StreamRef, handler => Handler,
-                  idle => Timeout, deadline => Deadline, fwd => FwdHeaders},
+                  idle => Timeout, deadline => Deadline, first_byte => FirstByte,
+                  fwd => FwdHeaders},
             run_on_connection(PoolName, ConnPid, StreamRef, fun() ->
                 stream_receive_loop(S, InitAcc)
             end);
@@ -381,7 +385,8 @@ stream_receive_loop(#{conn := ConnPid, ref := StreamRef, handler := Handler,
         {gun_data, ConnPid, StreamRef, nofin, Data} ->
             case Handler(Data, Acc) of
                 {continue, NewAcc} ->
-                    stream_receive_loop(S, NewAcc);
+                    %% 首块正文已到：首字节时限就此作废
+                    stream_receive_loop(S#{first_byte => infinity}, NewAcc);
                 {done, FinalAcc} ->
                     %% 提前结束：服务端还在发，连接不能复用
                     {discard, {ok, FinalAcc}}
@@ -419,19 +424,27 @@ stream_error_body(#{conn := ConnPid, ref := StreamRef} = S, Status, Headers, Acc
         {discard, {error, {http_error, Status, Acc, Headers}}}
     end.
 
-%% @private 本次 receive 最多等多久：空闲超时与总时限取小
-wait_ms(#{idle := Idle, deadline := infinity}) ->
-    Idle;
-wait_ms(#{idle := Idle, deadline := Deadline}) ->
-    min(Idle, max(0, Deadline - erlang:monotonic_time(millisecond))).
+%% @private 本次 receive 最多等多久：空闲超时、总时限、首字节时限取小
+wait_ms(#{idle := Idle} = S) ->
+    Now = erlang:monotonic_time(millisecond),
+    lists:min([Idle | [max(0, D - Now) || D <- [maps:get(deadline, S, infinity),
+                                                 maps:get(first_byte, S, infinity)],
+                                          D =/= infinity]]).
 
-%% @private 超时原因：总时限到了是 stream_timeout，否则是空闲超时 timeout
-timeout_reason(#{deadline := infinity}) ->
-    timeout;
-timeout_reason(#{deadline := Deadline}) ->
-    case erlang:monotonic_time(millisecond) >= Deadline of
-        true -> stream_timeout;
-        false -> timeout
+%% @private 超时原因：总时限到了是 stream_timeout，首字节时限到了是
+%% first_byte_timeout，否则是空闲超时 timeout
+timeout_reason(S) ->
+    Now = erlang:monotonic_time(millisecond),
+    Passed = fun(K) ->
+        case maps:get(K, S, infinity) of
+            infinity -> false;
+            D -> Now >= D
+        end
+    end,
+    case {Passed(deadline), Passed(first_byte)} of
+        {true, _} -> stream_timeout;
+        {false, true} -> first_byte_timeout;
+        _ -> timeout
     end.
 
 deadline(infinity) -> infinity;

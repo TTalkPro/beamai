@@ -42,6 +42,8 @@
 -define(ANTHROPIC_MODEL, <<"claude-sonnet-4-5-20250929">>).
 -define(ANTHROPIC_MAX_TOKENS, 8192).
 -define(API_VERSION, <<"2023-06-01">>).
+%% 1 小时缓存 TTL 的 beta 名
+-define(EXTENDED_TTL_BETA, <<"extended-cache-ttl-2025-04-11">>).
 
 %%====================================================================
 %% Behaviour 回调实现
@@ -105,27 +107,41 @@ stream_finalizer(_Config) -> fun beamai_llm_provider_common:finalize_anthropic_s
 
 
 %% @private 构建请求头（Anthropic 特有的 x-api-key 和 anthropic-version）
-build_headers(#{api_key := ApiKey}) ->
+%% 缓存用到 1h TTL 时并入 `anthropic-beta: extended-cache-ttl-2025-04-11`：官方端点
+%% 已 GA（多发无害），兼容端点（如 MiniMax /anthropic）缺它会静默退回 5m。
+build_headers(#{api_key := ApiKey} = Config) ->
     [
         {<<"x-api-key">>, ApiKey},
         {<<"anthropic-version">>, ?API_VERSION},
         {<<"Content-Type">>, <<"application/json">>}
-    ].
+    ] ++ case uses_extended_ttl(Config) of
+        true -> [{<<"anthropic-beta">>, ?EXTENDED_TTL_BETA}];
+        false -> []
+    end.
 
 %% @private 构建请求体（使用管道模式）
 build_request_body(Config, Request) ->
     Messages = beamai_chat_request:messages(Request),
     {SystemPrompt, UserMessages} = beamai_llm_message_adapter:extract_system_prompt(Messages),
-    {CacheStrategy, CacheControl} = parse_cache_strategy(Config),
+    {CacheStrategy, TtlSpec} = parse_cache_strategy(Config),
+    TailSkip = cache_tail_skip(Config),
+    AnthropicMessages = beamai_llm_message_adapter:to_anthropic(UserMessages),
+    Options = beamai_chat_request:options(Request),
+    validate_cache_ttl(CacheStrategy, TtlSpec, #{
+        tools => maps:get(tools, Options, []) =/= [],
+        system => SystemPrompt =/= undefined,
+        conversation => conversation_index(AnthropicMessages, TailSkip) =/= none}),
     Base = #{
         <<"model">> => maps:get(model, Config, ?ANTHROPIC_MODEL),
         <<"max_tokens">> => maps:get(max_tokens, Config, ?ANTHROPIC_MAX_TOKENS),
         <<"messages">> => apply_conversation_cache(
-            beamai_llm_message_adapter:to_anthropic(UserMessages), CacheStrategy, CacheControl)
+            AnthropicMessages, CacheStrategy, cache_control_for(TtlSpec, conversation), TailSkip)
     },
     ?BUILD_BODY_PIPELINE(Base, [
-        fun(B) -> maybe_add_system(B, SystemPrompt, CacheStrategy, CacheControl) end,
-        fun(B) -> maybe_add_tools(B, beamai_chat_request:options(Request), CacheStrategy, CacheControl) end,
+        fun(B) -> maybe_add_system(B, SystemPrompt, CacheStrategy,
+                                   cache_control_for(TtlSpec, system)) end,
+        fun(B) -> maybe_add_tools(B, Options, CacheStrategy,
+                                  cache_control_for(TtlSpec, tools)) end,
         fun(B) -> maybe_add_web_search(B, Config) end,
         fun(B) -> maybe_add_tool_choice(B, beamai_chat_request:options(Request)) end,
         fun(B) -> maybe_add_thinking(B, Config) end,
@@ -241,28 +257,113 @@ maybe_add_stream(Body, _) -> Body.
 %% Prompt 缓存（cache_control 注入）
 %%====================================================================
 
-%% @private 解析缓存策略与 cache_control 值
+%% @private 解析缓存策略与 TTL 规格
 %%
 %% Config 中 cache_control 可为：
 %%   - none | system_only | tools_only | system_and_tools | conversation | full（原子）
 %%     full = system_and_tools + conversation：tools 末尾、system、最后一条消息各一个断点（共 3 个，
 %%     Anthropic 上限 4）。多轮 Agent 用它：同一会话续读整段历史，换会话 / 换任务时
 %%     system + tools 这段前缀仍能命中（conversation 单独用时，新会话的第一条请求整段未命中）。
-%%   - #{strategy => 上述原子, ttl => <<"5m">> | <<"1h">>}（带 TTL）
+%%   - #{strategy => 上述原子, ttl => Ttl}，Ttl 两种形状：
+%%     * 标量 <<"5m">> | <<"1h">>：所有断点同一档（老用法）；
+%%     * 按断点给档的 map：键 tools / system / conversation，缺键或 undefined = 5 分钟
+%%       （cache_control 不带 ttl）。典型 `#{system => <<"1h">>, conversation => <<"5m">>}'：
+%%       前缀 1h、对话尾巴 5m——尾巴每轮被取代，付 1h 的 2× 写入费纯亏。
 %%
-%% 返回 {Strategy, CacheControl}，CacheControl 形如
-%% #{<<"type">> => <<"ephemeral">>}（含 ttl 时附带 <<"ttl">>）。
--spec parse_cache_strategy(map()) -> {atom(), map()}.
+%% 服务端规则：**长 TTL 的断点必须排在短 TTL 之前**（渲染顺序 tools → system →
+%% messages）。build_request_body 只按**实际打上的**断点校验次序，违者与 map 含未知键
+%% 一样返回 `{error, {invalid_request, #{reason => invalid_cache_ttl}}}'，不等服务端 400。
+%%
+%% 另有顶层 `cache_tail_skip => N'（缺省 0，可单次给）：对话断点往前挪 N 条，打在倒数
+%% 第 N+1 条消息上；条数不够则不打（**不回落到最后一条**）。给「前面几条不变、最后一条
+%% 每次都变」的请求用（续写：N = 1），对照 clj-agent `:cache-tail-skip`。
+%%
+%% 返回 {Strategy, TtlSpec}。
+-spec parse_cache_strategy(map()) -> {atom(), undefined | binary() | map()}.
 parse_cache_strategy(Config) ->
     case maps:get(cache_control, Config, none) of
         #{strategy := Strategy} = Spec ->
-            CC = case maps:get(ttl, Spec, undefined) of
-                undefined -> #{<<"type">> => <<"ephemeral">>};
-                Ttl -> #{<<"type">> => <<"ephemeral">>, <<"ttl">> => Ttl}
-            end,
-            {Strategy, CC};
+            {Strategy, maps:get(ttl, Spec, undefined)};
         Strategy when is_atom(Strategy) ->
-            {Strategy, #{<<"type">> => <<"ephemeral">>}}
+            {Strategy, undefined}
+    end.
+
+%% @private 某个断点的 cache_control 值
+cache_control_for(TtlSpec, Slot) ->
+    case ttl_for(TtlSpec, Slot) of
+        undefined -> #{<<"type">> => <<"ephemeral">>};
+        Ttl -> #{<<"type">> => <<"ephemeral">>, <<"ttl">> => Ttl}
+    end.
+
+%% @private 断点 TTL：map 按 slot 取，否则标量即全部同档
+ttl_for(Spec, Slot) when is_map(Spec) -> maps:get(Slot, Spec, undefined);
+ttl_for(Spec, _Slot) -> Spec.
+
+%% @private TTL 长短序：1h > 5m / 缺省
+ttl_rank(<<"1h">>) -> 1;
+ttl_rank(_) -> 0.
+
+%% @private 各策略打的断点（按渲染顺序 tools → system → messages）
+strategy_slots(system_only) -> [system];
+strategy_slots(tools_only) -> [tools];
+strategy_slots(system_and_tools) -> [tools, system];
+strategy_slots(conversation) -> [conversation];
+strategy_slots(full) -> [tools, system, conversation];
+strategy_slots(_) -> [].
+
+%% @private 校验 TTL：map 只认三个断点键；实际打上的断点里长 TTL 必须在短 TTL 之前
+validate_cache_ttl(Strategy, Spec, Present) ->
+    case is_map(Spec) of
+        true ->
+            case maps:keys(Spec) -- [tools, system, conversation] of
+                [] -> ok;
+                Bad ->
+                    beamai_llm_provider_common:invalid_request(#{
+                        reason => invalid_cache_ttl, unknown_keys => Bad,
+                        message => <<"cache_control ttl map only accepts tools / system / conversation">>})
+            end;
+        false ->
+            ok
+    end,
+    Slots = [S || S <- strategy_slots(Strategy), maps:get(S, Present, false)],
+    check_ttl_order([{S, ttl_for(Spec, S)} || S <- Slots], Spec).
+
+check_ttl_order([{A, TA}, {B, TB} = Next | Rest], Spec) ->
+    case ttl_rank(TA) < ttl_rank(TB) of
+        true ->
+            beamai_llm_provider_common:invalid_request(#{
+                reason => invalid_cache_ttl, before => A, later => B, ttl => Spec,
+                message => <<"cache_control ttl order: a longer TTL must come before a shorter one "
+                             "(render order tools -> system -> messages)">>});
+        false ->
+            check_ttl_order([Next | Rest], Spec)
+    end;
+check_ttl_order(_, _Spec) ->
+    ok.
+
+%% @private 是否用到 1h TTL（决定要不要带 extended-cache-ttl beta 头）
+uses_extended_ttl(Config) ->
+    try parse_cache_strategy(Config) of
+        {Strategy, Spec} ->
+            lists:any(fun(S) -> ttl_for(Spec, S) =:= <<"1h">> end, strategy_slots(Strategy))
+    catch _:_ -> false
+    end.
+
+%% @private 顶层 cache_tail_skip（缺省 0），不是非负整数即非法请求
+cache_tail_skip(Config) ->
+    case maps:get(cache_tail_skip, Config, 0) of
+        N when is_integer(N), N >= 0 -> N;
+        Other ->
+            beamai_llm_provider_common:invalid_request(#{
+                reason => invalid_cache_tail_skip, cache_tail_skip => Other,
+                message => <<"cache_tail_skip must be a non-negative integer">>})
+    end.
+
+%% @private 对话断点打在哪条消息上（1 起的下标）；条数不够返回 none
+conversation_index(Messages, TailSkip) ->
+    case length(Messages) - TailSkip of
+        N when N >= 1 -> N;
+        _ -> none
     end.
 
 %% @private 是否缓存 system 提示
@@ -283,13 +384,18 @@ add_cache_control_to_last(List, CC) ->
     {Init, [Last]} = lists:split(length(List) - 1, List),
     Init ++ [Last#{<<"cache_control">> => CC}].
 
-%% @private conversation 策略：在最后一条消息的末尾内容块上注入 cache_control
-%% 使截至当前的完整会话历史被缓存（增量缓存，每轮在新消息处打断点）。
-apply_conversation_cache(Messages, Strategy, CC) when
+%% @private conversation 策略：在最后一条（cache_tail_skip = N 时倒数第 N+1 条）消息的
+%% 末尾内容块上注入 cache_control，使截至该处的会话历史被缓存（增量缓存）。
+apply_conversation_cache(Messages, Strategy, CC, TailSkip) when
     Messages =/= [], (Strategy =:= conversation orelse Strategy =:= full) ->
-    {Init, [Last]} = lists:split(length(Messages) - 1, Messages),
-    Init ++ [cache_last_content_block(Last, CC)];
-apply_conversation_cache(Messages, _Strategy, _CC) ->
+    case conversation_index(Messages, TailSkip) of
+        none ->
+            Messages;
+        Idx ->
+            {Init, [Target | Rest]} = lists:split(Idx - 1, Messages),
+            Init ++ [cache_last_content_block(Target, CC) | Rest]
+    end;
+apply_conversation_cache(Messages, _Strategy, _CC, _TailSkip) ->
     Messages.
 
 %% @private 在单条消息的最后一个内容块上注入 cache_control

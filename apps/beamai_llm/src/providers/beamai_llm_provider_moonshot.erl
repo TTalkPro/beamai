@@ -148,7 +148,8 @@ build_request_body(Config, Request) ->
         fun(B) -> maybe_add_response_format(B, Config, beamai_chat_request:options(Request)) end,
         fun(B) -> beamai_llm_provider_common:maybe_add_tools(B, beamai_chat_request:options(Request)) end,
         fun(B) -> beamai_llm_provider_common:maybe_add_tool_choice(B, beamai_chat_request:options(Request)) end,
-        fun(B) -> beamai_llm_provider_common:maybe_add_stream(B, beamai_chat_request:options(Request)) end
+        fun(B) -> beamai_llm_provider_common:maybe_add_stream(B, beamai_chat_request:options(Request)) end,
+        fun(B) -> beamai_llm_provider_common:maybe_add_stream_options(B, Config, beamai_chat_request:options(Request)) end
     ]).
 
 %% @private 添加思考模式配置

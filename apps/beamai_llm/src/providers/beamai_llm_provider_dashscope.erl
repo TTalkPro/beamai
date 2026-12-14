@@ -22,6 +22,12 @@
 %%%   - 流式输出 (SSE)
 %%%   - 工具调用 (Function Calling)
 %%%   - 联网搜索
+%%%   - 思考模式：`enable_thinking => boolean()'，或 `thinking => enabled | disabled |
+%%%     #{type => enabled | disabled}' → `parameters.enable_thinking'（显式
+%%%     enable_thinking 优先；都没给就不写，由模型缺省决定）。思考内容（流式与非流式
+%%%     的 `reasoning_content'）进 response metadata 的 reasoning_content
+%%%   - `extra_parameters => map()'：原样并入 `parameters'（最后一步，可覆盖库生成的键；
+%%%     原生 API 私有字段如 `thinking_budget' 的逃生通道）
 %%%
 %%% 使用方式:
 %%% ```
@@ -185,8 +191,40 @@ build_parameters_pipeline(Params, Config, Request) ->
         fun(P) -> maybe_add_tools_param(P, beamai_chat_request:options(Request)) end,
         fun(P) -> maybe_add_top_p_param(P, Config) end,
         fun(P) -> maybe_add_enable_search_param(P, Config) end,
-        fun(P) -> maybe_add_tool_choice_param(P, beamai_chat_request:options(Request)) end
+        fun(P) -> maybe_add_tool_choice_param(P, beamai_chat_request:options(Request)) end,
+        fun(P) -> maybe_add_thinking_param(P, Config) end,
+        fun(P) -> maybe_add_extra_parameters(P, Config) end
     ]).
+
+%% @private 思考开关 → 原生 parameters.enable_thinking
+%% 原生 API 只有这一种写法；显式 enable_thinking 压过 thinking。
+maybe_add_thinking_param(Params, #{enable_thinking := V}) when is_boolean(V) ->
+    Params#{<<"enable_thinking">> => V};
+maybe_add_thinking_param(Params, Config) ->
+    case thinking_switch(maps:get(thinking, Config, undefined)) of
+        undefined -> Params;
+        V -> Params#{<<"enable_thinking">> => V}
+    end.
+
+thinking_switch(#{type := T}) -> thinking_switch(T);
+thinking_switch(#{<<"type">> := T}) -> thinking_switch(T);
+thinking_switch(enabled) -> true;
+thinking_switch(<<"enabled">>) -> true;
+thinking_switch(true) -> true;
+thinking_switch(disabled) -> false;
+thinking_switch(<<"disabled">>) -> false;
+thinking_switch(false) -> false;
+thinking_switch(_) -> undefined.
+
+%% @private extra_parameters 原样并入 parameters（atom 键转 binary）
+maybe_add_extra_parameters(Params, #{extra_parameters := Extra}) when is_map(Extra) ->
+    maps:fold(fun(K, V, Acc) -> Acc#{key_bin(K) => V} end, Params, Extra);
+maybe_add_extra_parameters(Params, _) ->
+    Params.
+
+key_bin(K) when is_atom(K) -> atom_to_binary(K, utf8);
+key_bin(K) when is_list(K) -> unicode:characters_to_binary(K);
+key_bin(K) -> K.
 
 %% @private 添加流式参数
 maybe_add_stream_param(Params, #{stream := true}) ->
@@ -249,8 +287,9 @@ accumulate_output_event(#{<<"choices">> := [Choice | _]}, Event, Acc) ->
     Content = maps:get(<<"content">>, Message, <<>>),
     FinishReason = maps:get(<<"finish_reason">>, Choice, maps:get(finish_reason, Acc)),
 
-    %% 累加工具调用
-    NewAcc = accumulate_tool_calls(Message, Acc),
+    %% 累加工具调用与思考内容（空串不算：百炼同块常带 "" 的另一格）
+    NewAcc = accumulate_reasoning(maps:get(<<"reasoning_content">>, Message, <<>>),
+                                  accumulate_tool_calls(Message, Acc)),
     accumulate_content(Content, FinishReason, Event, NewAcc);
 
 %% 旧格式：text 直接在 output 下
@@ -272,6 +311,12 @@ accumulate_content(Content, FinishReason, Event, Acc) ->
         finish_reason => beamai_utils:ensure_binary(FinishReason),
         usage => extract_usage(Event, Acc)
     }.
+
+%% @private 累加思考内容（incremental_output：每块是增量）
+accumulate_reasoning(RC, Acc) when is_binary(RC), RC =/= <<>> ->
+    Acc#{reasoning_content => <<(maps:get(reasoning_content, Acc, <<>>))/binary, RC/binary>>};
+accumulate_reasoning(_, Acc) ->
+    Acc.
 
 %% @private 累加工具调用（处理流式工具调用）
 accumulate_tool_calls(#{<<"tool_calls">> := Calls}, Acc) when is_list(Calls) ->
@@ -357,9 +402,13 @@ finalize_dashscope_stream(Acc) ->
         <<"role">> => <<"assistant">>,
         <<"content">> => maps:get(content, Acc, <<>>)
     },
-    Message = case maps:get(tool_calls, Acc, []) of
+    Message1 = case maps:get(tool_calls, Acc, []) of
         [] -> Message0;
         Calls -> Message0#{<<"tool_calls">> => [rebuild_raw_tool_call(C) || C <- Calls]}
+    end,
+    Message = case maps:get(reasoning_content, Acc, <<>>) of
+        <<>> -> Message1;
+        RC -> Message1#{<<"reasoning_content">> => RC}
     end,
     %% 原生流没有 [DONE]，正常结束的最后一个事件必带 finish_reason；
     %% 缺了（或一直是 "null"）就是被截断

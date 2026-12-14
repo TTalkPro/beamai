@@ -133,7 +133,7 @@ build_request_body(Config, Request) ->
         fun(B) -> beamai_llm_provider_common:maybe_add_tools(B, beamai_chat_request:options(Request)) end,
         fun(B) -> beamai_llm_provider_common:maybe_add_tool_choice(B, beamai_chat_request:options(Request)) end,
         fun(B) -> beamai_llm_provider_common:maybe_add_stream(B, beamai_chat_request:options(Request)) end,
-        fun(B) -> maybe_add_stream_options(B, Config, beamai_chat_request:options(Request)) end
+        fun(B) -> beamai_llm_provider_common:maybe_add_stream_options(B, Config, beamai_chat_request:options(Request)) end
     ]).
 
 %% @private 添加 token 上限
@@ -144,14 +144,3 @@ add_max_tokens(Body, #{max_completion_tokens := N}) when is_integer(N), N > 0 ->
 add_max_tokens(Body, Config) ->
     Body#{<<"max_tokens">> => maps:get(max_tokens, Config, ?OPENAI_MAX_TOKENS)}.
 
-%% @private 流式模式下添加 stream_options
-%% 默认开启 include_usage，使末尾 chunk 携带 usage 统计；
-%% 可通过 Config 的 stream_include_usage => false 关闭
-%% （部分 OpenAI 兼容代理不支持该参数）。
-maybe_add_stream_options(Body, Config, #{stream := true}) ->
-    case maps:get(stream_include_usage, Config, true) of
-        true -> Body#{<<"stream_options">> => #{<<"include_usage">> => true}};
-        false -> Body
-    end;
-maybe_add_stream_options(Body, _Config, _Request) ->
-    Body.

@@ -14,7 +14,7 @@
 -export([request/5, request_meta/5, stream_request/6, ensure_started/0]).
 -export([set_response/2, set_stream/2, set_stream_error/1, set_error/3,
          install/0, uninstall/1]).
--export([last_opts/0]).
+-export([last_opts/0, last_body/0, last_headers/0, reset_last/0]).
 
 %% 用 application env 跨进程传递响应（beamai_http 同进程调用，进程字典亦可，
 %% 这里用 application env 更稳妥）。
@@ -56,12 +56,14 @@ last_opts() ->
 
 ensure_started() -> ok.
 
-request(_Method, _Url, _Headers, _Body, Opts) ->
+request(_Method, _Url, ReqHeaders, ReqBody, Opts) ->
     record_opts(Opts),
+    record_req(ReqHeaders, ReqBody),
     {ok, body()}.
 
-request_meta(_Method, _Url, _Headers, _Body, Opts) ->
+request_meta(_Method, _Url, ReqHeaders, ReqBody, Opts) ->
     record_opts(Opts),
+    record_req(ReqHeaders, ReqBody),
     case application:get_env(beamai_core, fake_backend_error, undefined) of
         {Status, Body, Headers} ->
             {error, {http_error, Status, Body, Headers}};
@@ -71,8 +73,9 @@ request_meta(_Method, _Url, _Headers, _Body, Opts) ->
 
 %% 模拟流式：可选回传响应头，再按顺序把 SSE 数据块喂给 Handler，
 %% 返回最终累加状态（与真实后端的 {ok, State} 一致）。
-stream_request(_Method, _Url, _Headers, _Body, Opts, Handler) ->
+stream_request(_Method, _Url, ReqHeaders, ReqBody, Opts, Handler) ->
     record_opts(Opts),
+    record_req(ReqHeaders, ReqBody),
     case application:get_env(beamai_core, fake_backend_stream_error, undefined) of
         undefined -> fake_stream(Opts, Handler);
         Reason -> {error, Reason}
@@ -96,6 +99,28 @@ apply_handler(Handler, Input, Acc) ->
 
 record_opts(Opts) ->
     application:set_env(beamai_core, fake_backend_last_opts, Opts).
+
+%% 记下最近一次请求的头与体（体统一解成 map，供断言最终请求体）
+record_req(Headers, Body) ->
+    Decoded = case Body of
+        B when is_binary(B) -> try json:decode(B) catch _:_ -> B end;
+        M -> M
+    end,
+    application:set_env(beamai_core, fake_backend_last_body, Decoded),
+    application:set_env(beamai_core, fake_backend_last_headers, Headers).
+
+%% 最近一次请求体（解码后的 map；没有请求过为 undefined）
+last_body() ->
+    application:get_env(beamai_core, fake_backend_last_body, undefined).
+
+%% 最近一次请求头
+last_headers() ->
+    application:get_env(beamai_core, fake_backend_last_headers, []).
+
+%% 清掉记下的请求（断言「没有发请求」用）
+reset_last() ->
+    application:unset_env(beamai_core, fake_backend_last_body),
+    application:unset_env(beamai_core, fake_backend_last_headers).
 
 body() ->
     application:get_env(beamai_core, fake_backend_body, #{}).

@@ -826,7 +826,12 @@ parse_dashscope_output(#{<<"choices">> := [Choice | _]}, Raw) ->
         usage => parse_usage_dashscope(maps:get(<<"usage">>, Raw, #{})),
         raw => Raw,
         metadata => #{
-            request_id => maps:get(<<"request_id">>, Raw, undefined)
+            request_id => maps:get(<<"request_id">>, Raw, undefined),
+            %% 思考模式（enable_thinking）的思维链；空串按没有
+            reasoning_content => case maps:get(<<"reasoning_content">>, Message, null) of
+                <<>> -> null;
+                RC -> RC
+            end
         }
     })};
 %% 兼容旧格式：text + finish_reason 直接在 output 下

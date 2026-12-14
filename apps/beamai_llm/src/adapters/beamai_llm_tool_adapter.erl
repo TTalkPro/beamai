@@ -68,15 +68,15 @@ to_openai_tool(#{type := function, function := Func}) ->
             <<"parameters">> => maps:get(parameters, Func)
         }
     };
-to_openai_tool(#{name := Name, description := Desc, parameters := Params}) ->
-    %% 统一格式
+to_openai_tool(#{name := Name, description := Desc, parameters := Params} = Tool) ->
+    %% 统一格式；strict（beamai_tool 的 dialect => openai_strict 产出）随 function 透传
     #{
         <<"type">> => <<"function">>,
-        <<"function">> => #{
+        <<"function">> => maybe_strict(#{
             <<"name">> => Name,
             <<"description">> => Desc,
             <<"parameters">> => Params
-        }
+        }, Tool)
     };
 to_openai_tool(#{name := Name, description := Desc}) ->
     to_openai_tool(#{name => Name, description => Desc, parameters => default_params()});

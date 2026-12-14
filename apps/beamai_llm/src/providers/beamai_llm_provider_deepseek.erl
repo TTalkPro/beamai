@@ -181,19 +181,35 @@ stream_chat(Config, Request, Callback) ->
 fim(Config, Request) ->
     Url = build_fim_url(Config),
     Headers = build_headers(Config),
-    Body = build_fim_request_body(Config, Request),
     Opts = beamai_llm_provider_common:with_pool_opt(
                #{timeout => beamai_llm_provider_common:request_timeout(Config, deepseek)},
                Config),
-    beamai_llm_http_client:request(Url, Headers, Body, Opts,
-                                   beamai_llm_response_parser:parser_deepseek_fim()).
+    case fim_body(Config, Request, false) of
+        {ok, Body} ->
+            beamai_llm_http_client:request(Url, Headers, Body, Opts,
+                                           beamai_llm_response_parser:parser_deepseek_fim());
+        {error, _} = Error ->
+            Error
+    end.
 
 %% @doc 发送流式 FIM 填空补全请求
 -spec stream_fim(map(), map(), fun((term()) -> any())) -> {ok, map()} | {error, term()}.
 stream_fim(Config, Request, Callback) ->
     Url = build_fim_url(Config),
     Headers = build_headers(Config),
-    Body = build_fim_request_body(Config, beamai_chat_request:put_option(Request, stream, true)),
+    %% FIM 请求是普通 map（不是 beamai_chat_request），stream 标记直接写进去
+    case fim_body(Config, Request#{stream => true}, true) of
+        {ok, Body} -> do_stream_fim(Config, Url, Headers, Body, Callback);
+        {error, _} = Error -> Error
+    end.
+
+%% @private FIM 请求体 + 宿主 configure_request 钩子
+fim_body(Config, Request, Stream) ->
+    beamai_llm_provider_common:apply_request_hook(
+      Config, build_fim_request_body(Config, Request),
+      #{provider => deepseek, stream => Stream, model => maps:get(model, Config, undefined)}).
+
+do_stream_fim(Config, Url, Headers, Body, Callback) ->
     Opts = beamai_llm_provider_common:with_pool_opt(#{
         timeout => beamai_llm_provider_common:request_timeout(Config, deepseek),
         finalizer => fun(Acc) ->
@@ -273,6 +289,7 @@ build_request_body(Config, Request) ->
         fun(B) -> beamai_llm_provider_common:maybe_add_tools(B, Options) end,
         fun(B) -> add_tool_choice(B, Config, Options) end,
         fun(B) -> beamai_llm_provider_common:maybe_add_stream(B, Options) end,
+        fun(B) -> beamai_llm_provider_common:maybe_add_stream_options(B, Config, Options) end,
         fun(B) -> maybe_add_response_format(B, Config, Options) end,
         fun(B) -> add_thinking(B, Config, Options) end,
         fun(B) -> add_reasoning_effort(B, Config, Options) end
@@ -293,7 +310,8 @@ build_fim_request_body(Config, Request) ->
         fun(B) -> beamai_llm_provider_common:maybe_add_params(B, Config, ?FIM_CONFIG_PARAMS) end,
         %% Request 级参数后应用，可覆盖 Config 同名参数（如 stop）
         fun(B) -> beamai_llm_provider_common:maybe_add_params(B, Request, ?FIM_REQUEST_PARAMS) end,
-        fun(B) -> beamai_llm_provider_common:maybe_add_stream(B, Request) end
+        fun(B) -> beamai_llm_provider_common:maybe_add_stream(B, Request) end,
+        fun(B) -> beamai_llm_provider_common:maybe_add_stream_options(B, Config, Request) end
     ]).
 
 %% @private 添加响应格式（JSON 模式）
