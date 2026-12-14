@@ -50,6 +50,8 @@
 
 - 规则：`^[a-zA-Z0-9_-]{1,64}$`（两家交集）。`beamai_tool:validate/1` 报 `{invalid_name, Name, Suggested}`；ChatClient 加工具时同样校验
   （先看现有 add_tool 是否调用 validate，按现状接）。公开 `beamai_tool:valid_name/1`、`beamai_tool:sanitize_name/1`。
+  **落地**：3.1.0 注册路径只记 warning；2026-12-14 用户定与 clj-agent 对齐——`beamai_tool_registry:add/2` 注册期报错
+  `{invalid_tool_name, Name, Suggested}`（发布于 3.2.0）。
 - 外来工具清洗（beamai_extra `beamai_mcp_adapter`）：非法字符 → `_`，超 64 截断 + 6 位哈希后缀；同一批撞名再加哈希；
   调 MCP server 用原名（handler 闭包持有原名）；`metadata => #{mcp_name => 原名}`。
 

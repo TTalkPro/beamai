@@ -413,7 +413,20 @@ name_test_() ->
          {error, Errs} = beamai_tool:validate(Bad),
          ?assert(lists:member({invalid_name, <<"github.create issue/v2">>,
                                <<"github_create_issue_v2">>}, Errs))
-     end].
+     end,
+     {"注册期报错：非法工具名不能进 ChatClient / 注册表（带建议名）",
+      fun() ->
+          Bad = #{name => <<"github.create issue/v2">>, handler => fun(A) -> {ok, A} end},
+          ?assertError({invalid_tool_name, <<"github.create issue/v2">>, <<"github_create_issue_v2">>},
+                       beamai_chat_client:add_tool(beamai_chat_client:new(), Bad)),
+          ?assertError({invalid_tool_name, <<"a.b">>, <<"a_b">>},
+                       beamai_tool_registry:add_many(beamai_tool_registry:new(),
+                                                     [tool(), Bad#{name => <<"a.b">>}])),
+          ?assertError({invalid_tool_name, bad_atom, undefined},
+                       beamai_tool_registry:add(beamai_tool_registry:new(), Bad#{name => bad_atom}))
+      end},
+     {"合法名照常注册",
+      ?_assertMatch(#{<<"t">> := _}, beamai_tool_registry:add(beamai_tool_registry:new(), tool()))}].
 
 wire_validate_test_() ->
     V = fun(Extra) -> beamai_tool:validate(maps:merge(tool(), Extra)) end,

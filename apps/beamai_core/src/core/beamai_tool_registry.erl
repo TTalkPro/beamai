@@ -41,19 +41,20 @@ new() -> #{}.
 %% @doc 注册一个工具（以名称为键，重名覆盖）
 %%
 %% 名字不合 provider 规则（`^[a-zA-Z0-9_-]{1,64}$`，见 beamai_tool:valid_name/1）时
-%% 记一条 warning 并给出建议名，**照常注册**：注册路径历来不跑 beamai_tool:validate/1，
-%% 宽松的 provider（Ollama 等）也认这类名字；装配期要 fail fast 请自己调 validate/1。
+%% **注册期报错** `error({invalid_tool_name, Name, Suggested})`（Suggested 为
+%% beamai_tool:sanitize_name/1 的建议名）：这类名字发给 OpenAI / Anthropic 必定 400，
+%% 早报比到 provider 才暴露好（与 clj-agent 一致）。外来工具（MCP 等）请在接入时清洗
+%% 名字（beamai_extra 的 MCP adapter 已这样做）。
 -spec add(t(), beamai_tool:tool_spec()) -> t().
 add(Registry, #{name := Name} = Tool) ->
     case beamai_tool:valid_name(Name) of
-        true -> ok;
+        true ->
+            Registry#{Name => Tool};
         false when is_binary(Name) ->
-            logger:warning("tool ~ts: 工具名不合 ^[a-zA-Z0-9_-]{1,64}$，OpenAI / Anthropic 会拒绝；"
-                           "建议改名为 ~ts", [Name, beamai_tool:sanitize_name(Name)]);
+            erlang:error({invalid_tool_name, Name, beamai_tool:sanitize_name(Name)});
         false ->
-            logger:warning("tool ~tp: 工具名应为 binary", [Name])
-    end,
-    Registry#{Name => Tool}.
+            erlang:error({invalid_tool_name, Name, undefined})
+    end.
 
 %% @doc 批量注册
 -spec add_many(t(), [beamai_tool:tool_spec()]) -> t().
