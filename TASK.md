@@ -130,6 +130,16 @@ OpenAI provider encode/decode。`run/0` 现在输出统一汇总表，单场景�
 基线数据：[`benchmarks/BASELINE.md`](benchmarks/BASELINE.md)。
 核心场景提交：`42d8bd8`。
 
+### 工具参数 schema 统一 + provider 层借鉴（对照 clj-agent 1.0）— 实施完成，定为 3.0.0（未提交）
+
+> 设计文档：[`designs/tool_schema_unify.md`](designs/tool_schema_unify.md)
+> 执行清单：[`tasks/tool_schema_unify.md`](tasks/tool_schema_unify.md)
+
+单源双投影（声明 → JSON Schema，wire 与校验共用）、边界强转、外来 schema 放行优先校验（`input_schema`）、
+wire 方言（openai_strict / gemini）、统一错误消息；provider 层补单次调用选项（缺陷修复）、可配重试判据、
+额度 / 上下文超长细分、请求体钩子、DashScope 思考、Anthropic 缓存 TTL、空回复重试、首字节超时。
+验证：`rebar3 eunit` 1174 / 0，xref、dialyzer 0 告警。参数校验缺省开（用户定），版本 3.0.0。
+
 ### 运行时加固第二轮 — 批次 A–D 全部实施完成
 
 > 设计文档：[`designs/runtime_hardening_round2.md`](designs/runtime_hardening_round2.md)
