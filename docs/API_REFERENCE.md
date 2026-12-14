@@ -1064,6 +1064,10 @@ Behaviour 回调：
 
 从 ChatClient 取表：`beamai_tool_registry:specs(beamai_chat_client:tools(CC))`。
 
+⚠️ 3.2.0 起 `add/2`、`add_many/2` 在**注册期**校验工具名：不合 `^[a-zA-Z0-9_-]{1,64}$` 抛
+`error({invalid_tool_name, Name, 建议名})`（名字不是 binary 时建议名为 `undefined`）。
+`beamai_chat_client:add_tool/2`、`add_tools/2`、`add_tool_module/2` 都经由注册表，行为相同。
+
 ### 工具执行器：beamai_tool_executor
 
 工具的**运行侧**：按名解析 → 经 around_tool 洋葱执行 → 归一返回。对应 Spring AI 的

@@ -4,6 +4,25 @@
 
 ## [Unreleased]
 
+## [3.2.0] - 2026-12-14
+
+非法工具名在**注册期**直接报错（行为变更，见 Changed）。
+设计沿用 [designs/tool_schema_wire.md](designs/tool_schema_wire.md) 的工具名规则，2026-12-14 用户定与 clj-agent 对齐。
+
+⚠️ 迁移项：以前靠非法工具名（带 `.` / `/` / 空格等）"注册成功再等 provider 400" 的调用方，现在会在
+`beamai_chat_client:add_tool/2` 处抛 `error({invalid_tool_name, Name, Suggested})`。改法二选一：
+把名字改成合法名（`^[a-zA-Z0-9_-]{1,64}$`），或接入时用 `beamai_tool:sanitize_name/1` 清洗
+（外来工具如 MCP 的 server 侧原名保留在 handler 闭包里）。
+
+### Changed
+
+- ⚠️ **非法工具名注册期报错**（与 clj-agent 对齐）：`beamai_tool_registry:add/2`（`beamai_chat_client:add_tool/2`、
+  `add_tools/2`、`add_tool_module/2` 都经它）遇到不合 `^[a-zA-Z0-9_-]{1,64}$` 的名字抛
+  `error({invalid_tool_name, Name, Suggested})`（Suggested = `beamai_tool:sanitize_name/1` 的建议名；名字不是 binary 时为
+  `undefined`），原来只记 warning、照样注册。这类名字发给 OpenAI / Anthropic 必定 400，早报比到 provider 才暴露好；
+  外来工具（MCP 等）请在接入时清洗名字（beamai_extra 的 MCP adapter 已这样做）。
+- 三个 OTP 应用（`beamai_core`、`beamai_llm`、`beamai_agent`）版本统一升级为 `3.2.0`。
+
 ## [3.1.0] - 2026-12-14
 
 工具 schema 对齐 provider 官方文档（Anthropic structured outputs / define tools、OpenAI function calling）。

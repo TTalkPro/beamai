@@ -141,6 +141,15 @@ provider 感知的 strict（适配器按 provider 选方言）、新 `anthropic_
 `input_examples` / `wire_extra` 透传。同一套决定在 clj-agent 同步做（TS-05～TS-08）。
 验证：`rebar3 eunit` 1233 / 0，xref、dialyzer 0 告警，check_app_modules ok；beamai_extra MCP 名字清洗另见其 CHANGELOG。
 
+### 非法工具名注册期报错 — 实施完成，发布为 3.2.0
+
+> 规则与设计沿用：[`designs/tool_schema_wire.md`](designs/tool_schema_wire.md)
+
+`beamai_tool_registry:add/2`（`beamai_chat_client:add_tool/2` 等入口）遇到不合
+`^[a-zA-Z0-9_-]{1,64}$` 的工具名抛 `error({invalid_tool_name, Name, 建议名})`，
+不再只记 warning 照常注册（与 clj-agent 对齐）。行为变更 ⇒ 次版本升到 3.2.0。
+外来工具（MCP 等）在接入时用 `beamai_tool:sanitize_name/1` 清洗。
+
 ### 工具参数 schema 统一 + provider 层借鉴（对照 clj-agent 1.0）— 实施完成，定为 3.0.0（未提交）
 
 > 设计文档：[`designs/tool_schema_unify.md`](designs/tool_schema_unify.md)

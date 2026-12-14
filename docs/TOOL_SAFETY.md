@@ -44,8 +44,12 @@ Tool = #{
 
 - `beamai_tool:validate/1`：名字不合规 ⇒ `{invalid_name, Name, 建议名}`。
 - `beamai_tool:sanitize_name/1`：确定性清洗（非法字符 → `_`，超 64 截断并补 6 位哈希后缀）。
-- `beamai_tool_registry:add/2`（ChatClient `add_tool` 等）不跑 `validate/1`：名字不合规只记
-  `logger:warning` 并给出建议名，照常注册。
+- `beamai_tool_registry:add/2`（ChatClient `add_tool` 等）**注册期报错**（3.2.0 起）：
+  名字不合规抛 `error({invalid_tool_name, Name, 建议名})`，名字不是 binary 时建议名为 `undefined`。
+  3.x 时期只记 `logger:warning` 并照常注册。
+
+外来工具（MCP server 等）请在接入时清洗名字：注册用清洗后的名字，调用 MCP server 时用原名
+（原名保留在 handler 闭包或 metadata 里）。
 
 ## provider 感知的 strict（3.1.0）
 

@@ -49,9 +49,15 @@ and Anthropic rules).
 - `beamai_tool:validate/1`: an invalid name yields `{invalid_name, Name, Suggested}`.
 - `beamai_tool:sanitize_name/1`: deterministic cleanup (illegal characters become
   `_`; names longer than 64 characters are truncated and get a 6-character hash suffix).
-- `beamai_tool_registry:add/2` (used by `ChatClient:add_tool` and friends) does not
-  run `validate/1`: an invalid name only logs a `logger:warning` with a suggested
-  name, and the tool is still registered.
+- `beamai_tool_registry:add/2` (used by `ChatClient:add_tool` and friends) now **fails
+  at registration time** (from 3.2.0): an invalid name raises
+  `error({invalid_tool_name, Name, Suggested})`; the suggestion is `undefined` when
+  the name is not a binary. In 3.x it only logged a `logger:warning` and the tool was
+  still registered.
+
+External tools (MCP servers and friends) should be sanitized on ingestion: register
+with the sanitized name and keep the original name for the server call (held in the
+handler closure or in metadata).
 
 ## Provider-Aware Strict (3.1.0)
 

@@ -288,6 +288,11 @@ AI's split between `ChatClient`, `ToolCallbackResolver`/`ToolDefinition`/`ToolMe
 -spec valid_name(term()) -> boolean().
 -spec sanitize_name(binary() | atom() | string()) -> binary().
 
+%% From 3.2.0 the tool registry rejects invalid names at registration time:
+%% error({invalid_tool_name, Name, Suggested}) (Suggested is undefined when the
+%% name is not a binary). beamai_chat_client:add_tool/2, add_tools/2 and
+%% add_tool_module/2 all go through the registry and behave the same way.
+
 -spec invoke(tool_spec(), args()) -> tool_result().
 -spec invoke(tool_spec(), args(), beamai_context:t()) -> tool_result().
 
