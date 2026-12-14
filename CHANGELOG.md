@@ -4,6 +4,50 @@
 
 ## [Unreleased]
 
+## [3.0.0] - 2026-12-14
+
+主版本号升到 3：工具参数校验改为缺省开（破坏性变更，见 Changed）。
+对照 clj-agent 1.0 的工具参数 schema 重构与 provider 层可靠性项，设计见
+[designs/tool_schema_unify.md](designs/tool_schema_unify.md)，清单见 [tasks/tool_schema_unify.md](tasks/tool_schema_unify.md)。
+
+### Added
+
+- 新模块 `beamai_tool_schema`：参数声明是唯一事实源，投影出的 JSON Schema 既发给模型也用于运行时校验；
+  参数声明新增约束键 `minimum` / `maximum` / `exclusive_minimum` / `exclusive_maximum` / `multiple_of` /
+  `pattern` / `min_length` / `max_length` / `format` / `const` / `min_items` / `max_items` / `unique_items` /
+  `additional_properties`，`type` 多认 `number`。
+- **边界强转**：调用前把模型给的 `"3"` 转成声明类型（integer / float / boolean，只转顶层），顶层 `null` 视同未给并补 `default`。
+- tool spec 新键 `input_schema`（外来 JSON Schema 原样发给模型、放行优先地校验，供 MCP / 内联工具）、
+  `args_validator`（作者补充校验，只能收紧）、`dialect`（wire 方言）。
+- 新模块 `beamai_tool_dialect`：`openai_strict`（additionalProperties:false 铺满、required 全量、可选属性改可空、
+  oneOf→anyOf、allOf 合并、$ref 展开、节点预算 / 深度上限、open object 报错）与 `gemini`；`strict` 经 adapter 透传。
+- `beamai_json_schema` 选项 `mode => lenient`；`required` / `additionalProperties` 错误带 `property`。
+- `beamai_filters:tool_availability_filter/1`：本轮不广播暂时不可用的工具。
+- `beamai_llm`：重试判据 `skip_types` / `retryable`；错误类型 `quota_exhausted` / `context_overflow` /
+  `empty_completion`（都不重试）及 `code/1`、`is_quota_exhausted/1`、`is_context_overflow/1`、`classify_body/2`；
+  请求体钩子 `configure_request`；空回复重试 `empty_retries` / `empty_exhausted`（缺省不重试）；
+  流式首字节超时 `first_byte_timeout`；DashScope 原生 `enable_thinking` / `thinking` / `extra_parameters` 与
+  `reasoning_content` 解析；Anthropic 按断点 TTL 映射、1h 自动带 extended-cache-ttl beta 头、`cache_tail_skip`；
+  `stream_options` 覆盖。
+
+### Changed
+
+- 三个应用与 examples 版本号升到 `3.0.0`。
+- ⚠️ **工具参数校验缺省开**（原来 `strict_args => true` 才校验）：handler 收到的是强转后的值；缺必需参数 /
+  类型不对时 handler 不被调用，模型收到「参数校验失败（N 处）：…」自纠。`strict_args => false` 恢复旧行为。
+- `invalid_tool_args` 错误新增 `message`（`beamai_tool_error:message/1` 不再退回 `~p`）；`errors` 改为错误行
+  （binary）列表，原校验器 error map 挪到 `details`。
+- 429 而正文是额度用完（insufficient_quota、Token Plan / 用量上限、欠费、余额不足等）归 `quota_exhausted`，不再重试。
+- 流式 `include_usage` 扩到 deepseek（含 FIM）、moonshot、openrouter、智谱（openai 模式）。
+
+### Fixed
+
+- 单次调用的 temperature / max_tokens / model 等选项被 provider 静默丢弃（只读 Config）。
+- 参数声明里嵌套对象的 `required` 投影时丢失（模型与校验都看不到）。
+- draft-4 布尔 `exclusiveMinimum: true` 被当成边界值比较，任何数都被拒。
+- provider Config 的 `stream_timeout` 从未传到 HTTP 层；`beamai_llm_provider_deepseek:stream_fim/3` 每次调用都崩溃；
+  请求体构造失败时崩溃（现回 `{error, {invalid_request, _}}`）。
+
 ## [2.2.1] - 2026-12-07
 
 ### Fixed
