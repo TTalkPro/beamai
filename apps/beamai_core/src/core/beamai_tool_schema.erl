@@ -18,14 +18,15 @@
 %%%
 %%% | 声明类型 | 接受 | 转换 | 拒绝 |
 %%% |---|---|---|---|
-%%% | integer | 整数、整数值浮点、`"3"`、`"3.0"` | → 整数 | `"3.5"`、`"abc"`、`3.5` |
-%%% | float / number | 数字、`"3.5"` | 字符串 → 数字（数字原样） | `"abc"` |
+%%% | integer | 整数、\|x\| ≤ 2^53 的整数值浮点、`"3"`、`"3.0"`、`"1e3"`（数字串按精确十进制算） | → 整数（不截断、不经浮点） | `"3.5"`、`"abc"`、`3.5`、超过 2^53 的浮点 |
+%%% | float / number | 数字、`"3.5"`、`"1e3"` | 字符串 → 数字（纯整数写法给整数，其余一次正确舍入成浮点；数字原样） | `"abc"`、溢出 |
 %%% | boolean | `true/false`、`"true"/"false"` | → 原子 | `"maybe"`、`1` |
 %%% | string | 字符串 | 不转（数字不转成字符串） | — |
 %%% | array / object | — | 不转 | — |
 %%%
 %%% 顶层参数给 `null` 视同未给（去掉再补 `default`）；未知键保留；嵌套对象 / 数组内部
-%%% 不做深转。
+%%% 不做深转。数字串的写法只认 `[+-]?\d+(\.\d+)?([eE][+-]?\d+)?`（去首尾空白），去空白后最多
+%%% 400 字符、|指数| ≤ 400；强转从不创建 atom（参数键只经 `binary_to_existing_atom/2` 查找）。
 %%%
 %%% **任意层**的非必填属性给 `null` 也视同没给（校验时 `null_optional => absent`，
 %%% 两条路径都开）：wire 上开了 OpenAI strict 时可选属性是可空且必填的，模型按文档
@@ -54,6 +55,11 @@
 
 %% 回显值的最大字数（码点）：模型可能把整篇内容塞进类型错的参数
 -define(MAX_VALUE_CHARS, 200).
+%% 数字串强转的上限：去空白后的字符数、十进制指数的绝对值（防 "1e999999999" 一类输入让节点去算巨大整数）
+-define(MAX_NUMBER_CHARS, 400).
+-define(MAX_EXPONENT, 400).
+%% JSON 浮点能精确表示的整数上限 2^53
+-define(MAX_SAFE_INT, 9007199254740992).
 %% 外来 schema 的节点预算与深度上限（照 OpenAI strict_schema 的防御值）
 -define(MAX_SCHEMA_NODES, 100000).
 -define(MAX_SCHEMA_DEPTH, 100).
@@ -248,9 +254,9 @@ coerce_args(Params, Args) when is_map(Params), is_map(Args) ->
                       case coerce_value(maps:get(type, Spec, undefined), Value) of
                           {ok, V} ->
                               {AccArgs#{ArgKey => V}, Lines, Failed};
-                          error ->
-                              Line = <<Name/binary, ": 应为"/utf8,
-                                       (type_label(maps:get(type, Spec)))/binary,
+                          {error, Why} ->
+                              Line = <<Name/binary, ": "/utf8,
+                                       (coerce_reason(Why, maps:get(type, Spec)))/binary,
                                        "（实为 "/utf8, (value_text(Value))/binary, "）"/utf8>>,
                               {AccArgs, [Line | Lines], [Name | Failed]}
                       end;
@@ -289,42 +295,126 @@ find_arg(Key, Name, Args) ->
             end
     end.
 
+%% 强转失败原因：type（类型 / 写法不对）| too_long | exp_range | unsafe_float | out_of_range
 coerce_value(integer, V) when is_integer(V) -> {ok, V};
 coerce_value(integer, V) when is_float(V) ->
+    %% JSON 浮点：只收 |x| ≤ 2^53 的整数值。更大的浮点在 JSON 解码时就已丢了精度
+    %% （9007199254740993.0 解码成 9007199254740992.0），无从知道模型原本写的是哪个数，不猜
     case V == trunc(V) of
-        true -> {ok, trunc(V)};
-        false -> error
+        false -> {error, type};
+        true when abs(V) =< ?MAX_SAFE_INT -> {ok, trunc(V)};
+        true -> {error, unsafe_float}
     end;
 coerce_value(integer, V) when is_binary(V) ->
-    case parse_number(V) of
-        {ok, N} -> coerce_value(integer, N);
-        error -> error
+    %% 数字串按精确十进制算（不经浮点）：整数值精确收下，有小数部分拒绝，绝不截断
+    case parse_decimal(V) of
+        {ok, #{mantissa := M, exp10 := E}} when E >= 0 -> {ok, M * pow10(E)};
+        {ok, #{mantissa := M, exp10 := E}} ->
+            D = pow10(-E),
+            case M rem D of
+                0 -> {ok, M div D};
+                _ -> {error, type}
+            end;
+        {error, _} = Err -> Err
     end;
-coerce_value(integer, _) -> error;
+coerce_value(integer, _) -> {error, type};
 coerce_value(T, V) when (T =:= float orelse T =:= number), is_number(V) -> {ok, V};
-coerce_value(T, V) when (T =:= float orelse T =:= number), is_binary(V) -> parse_number(V);
-coerce_value(T, _) when T =:= float; T =:= number -> error;
+coerce_value(T, V) when (T =:= float orelse T =:= number), is_binary(V) ->
+    case parse_decimal(V) of
+        %% 纯整数写法（无小数点、无指数）照旧给整数
+        {ok, #{mantissa := M, plain := true}} -> {ok, M};
+        {ok, #{text := Canonical}} ->
+            %% 规范写法 D.De±X 交给 binary_to_float：一次正确舍入；溢出即 badarg
+            try {ok, binary_to_float(Canonical)}
+            catch error:badarg -> {error, out_of_range}
+            end;
+        {error, _} = Err -> Err
+    end;
+coerce_value(T, _) when T =:= float; T =:= number -> {error, type};
 coerce_value(boolean, V) when is_boolean(V) -> {ok, V};
 coerce_value(boolean, V) when is_binary(V) ->
     case string:lowercase(string:trim(V)) of
         <<"true">> -> {ok, true};
         <<"false">> -> {ok, false};
-        _ -> error
+        _ -> {error, type}
     end;
-coerce_value(boolean, _) -> error;
+coerce_value(boolean, _) -> {error, type};
 %% string / array / object / 未声明类型：不转，类型错交给 schema 报
 coerce_value(_, V) -> {ok, V}.
 
-parse_number(Bin) ->
-    S = binary_to_list(string:trim(Bin)),
-    case string:to_integer(S) of
-        {I, []} -> {ok, I};
-        _ ->
-            case string:to_float(S) of
-                {F, []} -> {ok, F};
-                _ -> error
-            end
+%% @private 数字串 → 精确十进制
+%%
+%% 语法 `[+-]?\d+(\.\d+)?([eE][+-]?\d+)?`（先去首尾空白）；`3.`、`.5`、`0x10`、`1_000`、
+%% `NaN`、`Infinity` 一律不认。去空白后超过 400 字符 ⇒ too_long；|指数| > 400 ⇒ exp_range
+%% （不去算 10^999999999）。值 = mantissa × 10^exp10（都是整数，精确）；`text` 是给
+%% binary_to_float 的规范写法；`plain` = 无小数点无指数。
+parse_decimal(Bin) ->
+    S = string:trim(Bin),
+    case byte_size(S) > ?MAX_NUMBER_CHARS of
+        true -> {error, too_long};
+        false -> parse_decimal_chars(binary_to_list(S))
     end.
+
+parse_decimal_chars(L0) ->
+    {Sign, L1} = case L0 of
+                     [$- | T] -> {"-", T};
+                     [$+ | T] -> {"", T};
+                     _ -> {"", L0}
+                 end,
+    {Int, L2} = lists:splitwith(fun is_digit/1, L1),
+    {Frac, L3, Dot} = case L2 of
+                          [$. | T2] ->
+                              {F, R} = lists:splitwith(fun is_digit/1, T2),
+                              {F, R, true};
+                          _ ->
+                              {[], L2, false}
+                      end,
+    Exp = case L3 of
+              [] -> {ok, 0, false};
+              [C | T3] when C =:= $e; C =:= $E ->
+                  {ESign, T4} = case T3 of
+                                    [$- | X] -> {-1, X};
+                                    [$+ | X] -> {1, X};
+                                    _ -> {1, T3}
+                                end,
+                  case T4 =/= [] andalso lists:all(fun is_digit/1, T4) of
+                      %% 先比位数再转整数：不为一串上百位的指数建大整数
+                      true when length(T4) =< 4 -> {ok, ESign * list_to_integer(T4), true};
+                      true -> exp_range;
+                      false -> syntax
+                  end;
+              _ ->
+                  syntax
+          end,
+    case {Int, Dot andalso Frac =:= [], Exp} of
+        {[], _, _} -> {error, type};
+        {_, true, _} -> {error, type};
+        {_, _, syntax} -> {error, type};
+        {_, _, exp_range} -> {error, exp_range};
+        {_, _, {ok, E, _}} when abs(E) > ?MAX_EXPONENT -> {error, exp_range};
+        {_, _, {ok, E, HasExp}} ->
+            FracDigits = case Frac of [] -> "0"; _ -> Frac end,
+            {ok, #{mantissa => list_to_integer(Sign ++ Int ++ Frac),
+                   exp10 => E - length(Frac),
+                   plain => not Dot andalso not HasExp,
+                   text => list_to_binary([Sign, Int, $., FracDigits, $e, integer_to_list(E)])}}
+    end.
+
+is_digit(C) -> C >= $0 andalso C =< $9.
+
+pow10(0) -> 1;
+pow10(N) when N > 0 -> list_to_integer([$1 | lists:duplicate(N, $0)]).
+
+%% @private 强转失败那一行的说明
+coerce_reason(type, Type) -> <<"应为"/utf8, (type_label(Type))/binary>>;
+coerce_reason(too_long, _) ->
+    <<"数字过长（最多 "/utf8, (integer_to_binary(?MAX_NUMBER_CHARS))/binary, " 个字符）"/utf8>>;
+coerce_reason(exp_range, _) ->
+    <<"指数超出范围（|e| ≤ "/utf8, (integer_to_binary(?MAX_EXPONENT))/binary, "）"/utf8>>;
+coerce_reason(unsafe_float, _) ->
+    <<"超出可精确表示的整数范围（±2^53），请直接给整数"/utf8>>;
+coerce_reason(out_of_range, _) ->
+    <<"超出浮点数范围"/utf8>>.
 
 type_label(integer) -> <<"整数"/utf8>>;
 type_label(float) -> <<"数字"/utf8>>;

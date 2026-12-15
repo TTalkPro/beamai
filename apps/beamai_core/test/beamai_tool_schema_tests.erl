@@ -472,3 +472,91 @@ availability_test_() ->
      {"没有 tools 时原样",
       ?_assertEqual(#{messages => [], opts => #{}}, Run(#{}))}
     ].
+
+%%====================================================================
+%% 数字强转：精确十进制、不截断、2^53、上限（外部反馈 2026-12-14）
+%%====================================================================
+
+num_tool() ->
+    #{name => <<"num">>, handler => fun(A) -> {ok, A} end,
+      parameters => #{n => #{type => integer}, x => #{type => float}}}.
+
+num(K, V) ->
+    case beamai_tool_schema:prepare_args(num_tool(), #{K => V}) of
+        {ok, A} -> {ok, maps:get(K, A)};
+        {error, #{errors := [E]}} -> {error, E}
+    end.
+
+integer_coercion_test_() ->
+    N = fun(V) -> num(<<"n">>, V) end,
+    [?_assertEqual({ok, 3}, N(<<"3">>)),
+     ?_assertEqual({ok, 7}, N(<<" +7 ">>)),
+     ?_assertEqual({ok, -3}, N(<<"-3.000">>)),
+     ?_assertEqual({ok, 1000}, N(<<"1e3">>)),
+     ?_assertEqual({ok, 1000}, N(<<"1.0E3">>)),
+     ?_assertEqual({ok, 25}, N(<<"2.5e1">>)),
+     ?_assertEqual({ok, 3}, N(<<"300e-2">>)),
+     ?_assertEqual({ok, 1000}, N(1.0e3)),
+     {"数字串精确：超过 2^53 也不偏（原来经浮点会偏 1）",
+      ?_assertEqual({ok, 9007199254740993}, N(<<"9007199254740993.0">>))},
+     {"整数字面量（大整数）原样",
+      ?_assertEqual({ok, 9007199254740993}, N(9007199254740993))},
+     {"有小数部分一律拒绝，不截断",
+      [?_assertEqual({error, <<"n: 应为整数（实为 \"2.5\"）"/utf8>>}, N(<<"2.5">>)),
+       ?_assertMatch({error, <<"n: 应为整数"/utf8, _/binary>>}, N(2.5)),
+       ?_assertMatch({error, <<"n: 应为整数"/utf8, _/binary>>}, N(<<"2.5e0">>)),
+       ?_assertMatch({error, <<"n: 应为整数"/utf8, _/binary>>}, N(<<"1e-1">>))]},
+     {"超过 2^53 的 JSON 浮点拒绝（解码时已丢精度，不猜）",
+      [?_assertMatch({error, <<"n: 超出可精确表示的整数范围"/utf8, _/binary>>},
+                     N(9007199254740994.0)),
+       ?_assertEqual({ok, 9007199254740992}, N(9007199254740992.0))]},
+     {"写法不认",
+      [?_assertMatch({error, <<"n: 应为整数"/utf8, _/binary>>}, N(V))
+       || V <- [<<"3.">>, <<".5">>, <<"0x10">>, <<"1_000">>, <<"NaN">>, <<"Infinity">>,
+                <<"1e">>, <<"e3">>, <<"--3">>, <<>>]]},
+     {"上限：指数 / 长度（不去算巨大整数，立刻拒绝）",
+      fun() ->
+          T0 = erlang:monotonic_time(millisecond),
+          ?assertMatch({error, <<"n: 指数超出范围"/utf8, _/binary>>}, N(<<"1e999999999">>)),
+          ?assertMatch({error, <<"n: 指数超出范围"/utf8, _/binary>>}, N(<<"1e401">>)),
+          ?assertMatch({error, <<"n: 指数超出范围"/utf8, _/binary>>},
+                       N(<<"1e", (binary:copy(<<"9">>, 50))/binary>>)),
+          ?assertMatch({ok, _}, N(<<"1e400">>)),
+          ?assertMatch({ok, _}, N(binary:copy(<<"9">>, 400))),
+          ?assertMatch({error, <<"n: 数字过长"/utf8, _/binary>>}, N(binary:copy(<<"9">>, 401))),
+          ?assert(erlang:monotonic_time(millisecond) - T0 < 1000)
+      end}].
+
+float_coercion_test_() ->
+    X = fun(V) -> num(<<"x">>, V) end,
+    [?_assertEqual({ok, 1000.0}, X(<<"1e3">>)),
+     ?_assertEqual({ok, 2.5}, X(<<"2.5">>)),
+     ?_assertEqual({ok, 150.0}, X(<<"1.5e2">>)),
+     {"纯整数写法照旧给整数", ?_assertEqual({ok, 3}, X(<<"3">>))},
+     ?_assertEqual({ok, 0.1}, X(<<"0.1">>)),
+     {"溢出拒绝", ?_assertMatch({error, <<"x: 超出浮点数范围"/utf8, _/binary>>}, X(<<"1e400">>))},
+     {"写法不认", ?_assertMatch({error, <<"x: 应为数字"/utf8, _/binary>>}, X(<<"Infinity">>))}].
+
+%% 外部反馈：模型每次重试都编一个新枚举值 / 新键，若被转成 atom 会慢慢撑爆 atom 表
+no_atom_growth_test() ->
+    T = #{name => <<"t">>, handler => fun(A) -> {ok, A} end,
+          parameters => #{u => #{type => string, enum => [<<"c">>, <<"f">>]},
+                          o => #{type => object, properties => #{k => #{type => string}}}},
+          strict => true},
+    Run = fun(I) ->
+              Tag = integer_to_binary(I),
+              Args = #{<<"u">> => <<"novel_enum_", Tag/binary>>,
+                       <<"novel_key_", Tag/binary>> => 1,
+                       <<"o">> => #{<<"nested_key_", Tag/binary>> => Tag}},
+              _ = beamai_tool_schema:prepare_args(T, Args),
+              _ = beamai_tool:invoke(T, Args),
+              _ = beamai_tool_schema:prepare_args(#{name => <<"m">>, handler => fun(A) -> {ok, A} end,
+                                                    input_schema => #{<<"type">> => <<"object">>,
+                                                                      <<"properties">> => #{<<"p_", Tag/binary>> => #{<<"type">> => <<"string">>}},
+                                                                      <<"required">> => [<<"q_", Tag/binary>>]}},
+                                                  Args)
+          end,
+    Run(0),
+    Before = erlang:system_info(atom_count),
+    lists:foreach(Run, lists:seq(1, 5000)),
+    ?assertEqual(Before, erlang:system_info(atom_count)).

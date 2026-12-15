@@ -2,7 +2,19 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 格式。
 
-## [Unreleased]
+## [3.2.1] - 2026-12-15
+
+### Fixed
+
+- **参数强转的数字串改按精确十进制算**（外部反馈 [feedbacks/2026-12-14-coercion-atoms-and-integer-forms.md](feedbacks/2026-12-14-coercion-atoms-and-integer-forms.md)）：
+  integer 字段的 `"9007199254740993.0"` 原来经浮点悄悄变成 9007199254740992，现在精确收下；`"1e3"` / `"2.5e1"` 原来被拒
+  （float 字段也拒），现在收为 1000 / 25（float 字段 1000.0）。有小数部分的（`"2.5"`、`2.5`）照旧拒绝、绝不截断。
+  写法只认 `[+-]?\d+(\.\d+)?([eE][+-]?\d+)?`（去首尾空白）；去空白后超过 400 字符报「数字过长」，|指数| > 400 报「指数超出范围」
+  （`"1e999999999"` 立刻拒，不去算巨大整数）。integer 字段收到 JSON 浮点只收 |x| ≤ 2^53 的整数值，更大的报
+  「超出可精确表示的整数范围（±2^53），请直接给整数」（解码时已丢精度，不猜）；float 字段溢出报「超出浮点数范围」。
+- `beamai_agent_delegate`：取参数不再 `binary_to_atom/2`（改为先 binary 键、再**已存在的** atom 键）——全库不再从任何输入新建 atom。
+  强转 / 校验路径本来就不建 atom，新增回归测试 `no_atom_growth_test` 钉住（5000 次调用、每次新枚举值 + 新键，atom 数不变）。
+- 三个 OTP 应用（`beamai_core`、`beamai_llm`、`beamai_agent`）版本统一升级为 `3.2.1`。
 
 ## [3.2.0] - 2026-12-14
 

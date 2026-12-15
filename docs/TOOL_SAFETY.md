@@ -38,6 +38,9 @@ Tool = #{
 除 `strict_args` 外，这些策略都是 opt-in。**参数校验在 3.0.0 起缺省开启**；旧行为可用
 `strict_args => false` 显式关闭。
 
+参数强转在 3.2.1 起按精确十进制处理数字串：integer 不经浮点、不截断；float / number 认
+科学计数法并拒绝溢出。参数键只查已存在的 atom，输入不会新增 atom。
+
 ## 工具名规则
 
 工具名必须匹配 `^[a-zA-Z0-9_-]{1,64}$`（OpenAI 与 Anthropic 的交集）。

@@ -348,14 +348,24 @@ to_msg(R) when is_atom(R) -> atom_to_binary(R, utf8);
 to_msg(R) -> iolist_to_binary(io_lib:format("~p", [R])).
 
 arg(Args, Key) when is_binary(Key) ->
-    AtomKey = binary_to_atom(Key, utf8),
-    to_bin(maps:get(Key, Args, maps:get(AtomKey, Args, <<>>))).
+    to_bin(arg_value(Args, Key, <<>>)).
 
 arg_list(Args, Key) when is_binary(Key) ->
-    AtomKey = binary_to_atom(Key, utf8),
-    case maps:get(Key, Args, maps:get(AtomKey, Args, [])) of
+    case arg_value(Args, Key, []) of
         L when is_list(L) -> [to_bin(X) || X <- L];
         _ -> []
+    end.
+
+%% @private 先按 binary 键取，再按**已存在的** atom 键取（直接调用方可能用 atom 键）。
+%% 不用 binary_to_atom/2：atom 不回收，不从任何输入新建 atom。
+arg_value(Args, Key, Default) ->
+    case maps:find(Key, Args) of
+        {ok, V} -> V;
+        error ->
+            try binary_to_existing_atom(Key, utf8) of
+                A -> maps:get(A, Args, Default)
+            catch error:badarg -> Default
+            end
     end.
 
 to_bin(B) when is_binary(B) -> B;

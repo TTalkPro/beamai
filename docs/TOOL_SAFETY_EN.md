@@ -41,6 +41,11 @@ Except for `strict_args`, these policies are opt-in. **Argument validation is
 on by default from 3.0.0.** Use `strict_args => false` to restore the old
 behavior explicitly.
 
+From 3.2.1, argument coercion parses numeric strings as exact decimal values:
+integer values do not pass through floating point and are never truncated;
+float / number accepts scientific notation and rejects overflow. Argument keys
+only look up existing atoms, so input cannot grow the atom table.
+
 ## Tool Name Rules
 
 Tool names must match `^[a-zA-Z0-9_-]{1,64}$` (the intersection of the OpenAI

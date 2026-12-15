@@ -541,6 +541,9 @@ ChatClient 是基础设施层，负责工具注册、LLM 服务配置、Filter �
 原样留在交给 handler 的参数里。强转只作用于顶层参数：integer / float / number /
 boolean 接受字符串形式，string / array / object 不做深转；未知键保留。
 
+3.2.1 起，数字串按精确十进制解析：integer 字段整数值不经浮点、不截断；`"1e3"` 可用于
+integer / float / number；超过 2^53 的 JSON 浮点整数拒绝。强转和校验不从输入新建 atom。
+
 ### 工具 Schema 方言：beamai_tool_dialect
 
 发送给 provider 前的 JSON Schema 写法变换；不参与运行时校验。

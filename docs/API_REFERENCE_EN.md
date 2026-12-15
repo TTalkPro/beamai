@@ -447,6 +447,11 @@ passed to the handler. Coercion applies only to
 top-level parameters: integer, float, number, and boolean accept string forms; string,
 array, and object are not converted deeply. Unknown keys are preserved.
 
+Since 3.2.1, numeric strings are parsed as exact decimal values: integer fields accept
+integral strings without going through floating point or truncation; `"1e3"` is accepted
+for integer / float / number; JSON floats above 2^53 are rejected for integer fields.
+Coercion and validation never create atoms from input.
+
 ### Tool Schema Dialect: beamai_tool_dialect
 
 Transforms JSON Schema into a provider wire dialect before advertisement. It does not
