@@ -1,5 +1,6 @@
 %%%-------------------------------------------------------------------
-%%% @doc finish_category / raw_finish_reason / is_refusal 与 parts 视图
+%%% @doc finish_category / raw_finish_reason / is_refusal、parts 视图与
+%%% last_user_message（裁剪历史时"护住这一轮的用户原话"）
 %%% （designs/spring_ai_borrow.md §4）
 %%% @end
 %%%-------------------------------------------------------------------
@@ -67,3 +68,21 @@ parts_media_test() ->
     Msg = #{role => user, content => [#{type => text, text => <<"look">>}, Img]},
     ?assertEqual([#{type => text, text => <<"look">>}, #{type => media, part => Img}],
                  beamai_message:parts(Msg)).
+
+%%====================================================================
+%% last_user_message：护住这一轮的用户原话
+%%====================================================================
+
+last_user_message_test() ->
+    U1 = beamai_message:user(<<"u1">>),
+    A1 = beamai_message:assistant(<<"a1">>),
+    U2 = beamai_message:user(<<"u2">>),
+    ?assertEqual(U2, beamai_message:last_user_message([U1, A1, U2])),
+    ?assertEqual(U1, beamai_message:last_user_message([U1, A1])),
+    ?assertEqual(undefined, beamai_message:last_user_message([A1])),
+    ?assertEqual(undefined, beamai_message:last_user_message([])),
+    %% binary 角色写法也认
+    ?assertEqual(#{role => <<"user">>, content => <<"u3">>},
+                 beamai_message:last_user_message([#{role => <<"user">>, content => <<"u3">>}])),
+    %% 非列表 → undefined（不抛）
+    ?assertEqual(undefined, beamai_message:last_user_message(undefined)).

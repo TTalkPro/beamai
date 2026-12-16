@@ -64,6 +64,64 @@ window_provider_drops_orphan_tool_test() ->
     gen_server:stop(Pid).
 
 %%====================================================================
+%% 窗口护住这一轮的用户原话（对照 clj-agent compaction-filter 的 :keep-last-user?）
+%%====================================================================
+
+%% 长工具循环：这一轮的用户原话早于窗口，但模型必须还看得见它
+window_keeps_last_user_message_test() ->
+    Name = unique_name(win_keep_user),
+    {ok, Pid} = beamai_chat_memory_ets:start_link(Name),
+    Win = beamai_memory_provider_default:new(beamai_chat_memory_ets:handle(Name), 2),
+    Sys = #{role => system, content => <<"sys">>},
+    U0 = #{role => user, content => <<"原话"/utf8>>},
+    A1 = #{role => assistant, content => <<"a1">>},
+    A2 = #{role => assistant, content => <<"a2">>},
+    A3 = #{role => assistant, content => <<"a3">>},
+    ok = beamai_memory_provider:append(Win, <<"c">>, [Sys, U0, A1, A2, A3]),
+    Full = beamai_memory_provider:history(Win, <<"c">>),
+    Sent = beamai_memory_provider:prepare(Win, <<"c">>, Full),
+    %% system 置顶；窗口 = 最近 2 条非系统；原话在窗口外 ⇒ 补在窗口之前（原次序）
+    ?assertEqual([Sys, U0, A2, A3], Sent),
+    gen_server:stop(Pid).
+
+%% 用户原话在窗口内 ⇒ 行为不变（不多带消息）
+window_last_user_inside_window_unchanged_test() ->
+    Name = unique_name(win_keep_user_in),
+    {ok, Pid} = beamai_chat_memory_ets:start_link(Name),
+    Win = beamai_memory_provider_default:new(beamai_chat_memory_ets:handle(Name), 2),
+    Sys = #{role => system, content => <<"sys">>},
+    A1 = #{role => assistant, content => <<"a1">>},
+    U2 = #{role => user, content => <<"u2">>},
+    ok = beamai_memory_provider:append(Win, <<"c">>, [Sys, A1, U2]),
+    Full = beamai_memory_provider:history(Win, <<"c">>),
+    ?assertEqual([Sys, A1, U2], beamai_memory_provider:prepare(Win, <<"c">>, Full)),
+    gen_server:stop(Pid).
+
+%% 工具调用与结果照常成对丢：护住用户消息不改变成对处置
+window_keeps_last_user_drops_tool_pairs_test() ->
+    Name = unique_name(win_keep_user_pairs),
+    {ok, Pid} = beamai_chat_memory_ets:start_link(Name),
+    Win = beamai_memory_provider_default:new(beamai_chat_memory_ets:handle(Name), 2),
+    U0 = #{role => user, content => <<"原话"/utf8>>},
+    A1 = #{role => assistant, tool_calls => [#{id => <<"c1">>, name => <<"read">>,
+                                             arguments => #{}}]},
+    T1 = #{role => tool, tool_call_id => <<"c1">>, name => <<"read">>, content => <<"r1">>},
+    A2 = #{role => assistant, tool_calls => [#{id => <<"c2">>, name => <<"read">>,
+                                             arguments => #{}}]},
+    T2 = #{role => tool, tool_call_id => <<"c2">>, name => <<"read">>, content => <<"r2">>},
+    ok = beamai_memory_provider:append(Win, <<"c">>, [U0, A1, T1, A2, T2]),
+    Full = beamai_memory_provider:history(Win, <<"c">>),
+    Sent = beamai_memory_provider:prepare(Win, <<"c">>, Full),
+    %% 窗口 = 最近 2 条 = [A2, T2]（成对留着）；原话钉在最前
+    ?assertEqual([U0, A2, T2], Sent),
+    %% 没有孤儿工具结果（结果都有对应的调用消息）
+    CallIds = [maps:get(id, TC) || #{role := assistant, tool_calls := TCs} <- Sent,
+                                  TC <- TCs],
+    ResultIds = [maps:get(tool_call_id, M) || #{role := tool} = M <- Sent],
+    ?assertEqual([], [Id || Id <- ResultIds, not lists:member(Id, CallIds)]),
+    gen_server:stop(Pid).
+
+%%====================================================================
 %% response_to_message 单元测试
 %%====================================================================
 

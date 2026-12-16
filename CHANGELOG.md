@@ -2,6 +2,36 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 格式。
 
+## [Unreleased]
+
+### Added
+
+- **内置压缩记忆 provider `beamai_memory_provider_compaction`**：`memory => {compaction, Opts}`
+  一行接入，估算 token 超过 `threshold` 后按“微压缩 → 摘要 → 丢最老”降级。存储与策略保持分层：
+  store 仍持久全量历史，compaction 只改发送视图；Agent 简写使用默认 store，直连构造可包 ETS/DETS
+  等任意 `beamai_chat_memory`。摘要视图按前缀 hash 缓存；摘要连续失败自动熔断并退回丢最老。
+  `summarizer` 缺省 auto，用本 agent 的 llm；设为 `undefined` 只做微压缩和丢最老。
+  设计见 [designs/compaction_provider.md](designs/compaction_provider.md)。
+
+### Deprecated
+
+- `beamai_agent_seed_memory` 改名为 `beamai_memory_provider_seed`：所有 `beamai_memory_provider`
+  behaviour 的策略实现统一 `beamai_memory_provider_*` 命名（与 `beamai_memory_provider_default` /
+  `beamai_memory_provider_compaction` 同族）。旧模块保留为内部转调的 deprecated 别名，
+  **下个大版本删除**，请迁移。
+
+### Fixed
+
+- **窗口护住这一轮的用户原话**（借鉴 clj-agent 1.1.2，见
+  [designs/keep_last_user_borrow.md](designs/keep_last_user_borrow.md)）：`memory => {window, N}` 的滑动窗口
+  在长工具循环里第一刀就会切掉**这一轮的用户消息**，模型看不见诉求便答非所问。现在最后一条用户消息
+  永远留在视图里：在窗口内则原样保留，在窗口外则按原次序补在窗口之前（视图最多比窗口多一条消息）。
+  `beamai_agent_delegate` 的 `parent_window => N`（子 agent 看父会话上下文）同样处理。
+  新增 `beamai_message:last_user_message/1`（取最后一条用户消息，atom / binary 角色写法都认）。
+- **compaction 护住这一轮的用户原话**（对照 clj-agent `:keep-last-user?`）：摘要路径的安全切点
+  只在本轮用户消息之前；丢最老路径遇到本轮用户消息时按原次序钉在头部。摘要消息虽然用 `user`
+  角色发送，但带 `compaction => summary` 标记，不会被视为“真实用户消息”。
+
 ## [3.2.1] - 2026-12-15
 
 ### Fixed

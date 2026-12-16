@@ -36,6 +36,7 @@ Design rationale: [design/chat_client_memory_filter_redesign.md](../design/chat_
 - [ChatMemory Behaviour (storage layer)](#chatmemory-behaviour-storage-layer)
 - [Memory Provider (policy layer / Agent-level)](#memory-provider-policy-layer--agent-level)
 - [Sliding Window](#sliding-window)
+- [Compaction Memory](#compaction-memory)
 - [Data Flow](#data-flow)
 
 ---
@@ -56,6 +57,7 @@ Design rationale: [design/chat_client_memory_filter_redesign.md](../design/chat_
 | `beamai_chat_memory_dets` | Storage | DETS persistent implementation (history recovered per conversation_id after restart) |
 | `beamai_memory_provider` | Policy | Provider **behaviour** + dispatch API: history/append/prepare/clear |
 | `beamai_memory_provider_default` | Policy | Default provider: wraps a store; `new/2` adds a sliding window |
+| `beamai_memory_provider_compaction` | Policy | Built-in compaction provider: micro-compaction → summarize → drop oldest |
 | `beamai_memory_filter` | ChatClient entry | A single filter: around_chat stores delta + expands history (before), stores reply (after) |
 | `beamai_chat_client:new/2` | ChatClient entry | Put the memory filter into the filters list at build time (first = outermost) |
 
@@ -173,12 +175,13 @@ beamai_memory_provider:clear(Provider, ConvId).
 
 ### Wiring it into an Agent
 
-The `memory` key of `beamai_agent:new/1` accepts five forms:
+The `memory` key of `beamai_agent:new/1` accepts six forms:
 
 | Config | Effect |
 |---|---|
 | absent / `default` | Shared default ETS store, no window (**memory is on by default**) |
 | `{window, N}` | Shared default store + an N-message sliding window |
+| `{compaction, Opts}` | Shared default store + token-over-limit compaction |
 | `{store, Handle}` | Your own store, no window |
 | `{Module, Ref}` | A fully custom provider (must implement `beamai_memory_provider`) |
 | `false` / `none` | No memory |
@@ -186,6 +189,16 @@ The `memory` key of `beamai_agent:new/1` accepts five forms:
 ```erlang
 %% Simplest: default memory with a 50-message window
 {ok, Agent} = beamai_agent:new(#{llm => LlmConfig, memory => {window, 50}}),
+
+%% Batteries-included compaction: start when the estimate exceeds 8000 tokens.
+%% By default the summarizer uses this agent's LLM.
+{ok, Agent1} = beamai_agent:new(#{llm => LlmConfig, memory => {compaction, 8000}}),
+
+%% Disable summarization: micro-compaction plus drop-oldest fallback only.
+{ok, Agent2} = beamai_agent:new(#{
+    llm => LlmConfig,
+    memory => {compaction, #{threshold => 8000, summarizer => undefined}}
+}),
 
 %% Bring your own store (e.g. DETS persistence)
 {ok, _} = beamai_chat_memory_dets:start_link(my_mem, #{file => "data/chat.dets"}),
@@ -220,16 +233,80 @@ The window rules of `beamai_memory_provider_default` (see its `safe_window/2`):
 - only the most recent N non-system messages are retained;
 - orphaned leading `tool` messages are dropped after trimming (so a tool result never
   lacks its matching tool_call).
+- the **last user message is always kept** (this turn's original request): when it falls
+  outside the window it is pinned, in original order, in front of the window — the model
+  always sees the request it is answering. In a long tool loop the very first cut would
+  otherwise drop it, and the model then answers something else (cf. clj-agent's
+  compaction-filter `:keep-last-user?`). Cost: the view holds at most one message more
+  than the window.
 
 `new/1` is equivalent to a window of `infinity`: `prepare` is the identity and the context
 is unbounded.
+
+## Compaction Memory
+
+
+`beamai_memory_provider_compaction` is a batteries-included **compaction policy**.
+It is not a storage backend: when constructed directly, it still wraps a
+`beamai_chat_memory` store; the Agent shorthand `{compaction, Opts}` uses the shared
+default store. The store always keeps the full history; compaction only changes the view
+returned by `prepare/3`.
+
+### Algorithm
+
+When the estimated token count exceeds `threshold`, the policy degrades in order:
+
+1. **Micro-compaction**: truncate oversized `tool` results into head + marker + tail;
+   stop if the new estimate fits.
+2. **Summarization**: replace the largest safe prefix after system messages and before
+   **this turn's user message** with one `[context-summary]` message. The cut never splits
+   a tool_call / tool_result pair and never swallows this turn's original user request
+   (cf. clj-agent's `:keep-last-user?`). Summary views are cached by prefix hash, so the
+   summarizer is not called again while the prefix is unchanged.
+3. **Drop oldest**: when summaries are disabled / fail / still do not fit, drop the oldest
+   safe segments. If this turn's user message falls in a removed segment, it is pinned at
+   the head in original order.
+
+After `max_summary_failures` (default: 3) consecutive failures, summarization is
+disabled for that conversation and micro-compaction + drop-oldest remains as fallback.
+One successful summarization resets the counter.
+
+### Options
+
+For Agent shorthand, `Opts` can be a map or an integer threshold:
+
+| Option | Meaning | Default |
+|---|---|---|
+| `threshold` | Start when the estimate exceeds this many tokens | 8000 |
+| `summarizer` | `fun((Transcript) -> SummaryText)` or `undefined` | auto for Agent shorthand (this agent's LLM); `undefined` for direct construction |
+| `estimator` | `fun((Messages) -> Tokens)` | byte-count heuristic |
+| `max_transcript_tokens` | Budget for the transcript sent to the summarizer | `max(2000, threshold / 2)` |
+| `tool_result_limit` | Byte limit for one tool result | 3000 |
+| `max_summary_failures` | Consecutive-failure circuit breaker | 3 |
+
+Direct construction with another storage backend:
+
+```erlang
+{ok, _} = beamai_chat_memory_dets:start_link(my_mem, #{file => "data/chat.dets"}),
+Store = beamai_chat_memory_dets:handle(my_mem),
+Provider = beamai_memory_provider_compaction:new(Store, #{
+    threshold => 8000,
+    summarizer => beamai_memory_provider_compaction:chat_summarizer(LlmConfig)
+}),
+{ok, Agent} = beamai_agent:new(#{memory => Provider, llm => LlmConfig}).
+```
+
+> **A summary is not a persistence layer**: `history/2` still returns the full history;
+> summary caching only affects the next send view. `clear/2` clears history and this
+> conversation's summary cache / failure counter.
 
 > **The ChatClient-level path currently has no window**: `beamai_memory_filter` replaces
 > messages with the store's full history. To trim, either take the Agent path with a
 > provider, or write your own `beamai_chat_memory` store that trims inside `mem_get`.
 >
-> Token-based trimming and summarization are intentionally not in core; provide them from
-> an upper layer by implementing `beamai_memory_provider`.
+> Window- and token-based trimming both belong at the Agent-level memory provider layer.
+> `beamai_memory_provider_compaction` is built in; continue with a custom provider for
+> more complex strategies.
 
 ## Data Flow (ChatClient-level: with tool loop, delta mode)
 
@@ -283,6 +360,7 @@ history, and they compose freely.
 | `apps/beamai_core/src/core/beamai_chat_memory_dets.erl` | DETS persistent implementation |
 | `apps/beamai_core/src/behaviours/beamai_memory_provider.erl` | policy-layer behaviour + dispatch API |
 | `apps/beamai_core/src/core/beamai_memory_provider_default.erl` | default provider (optional sliding window) |
+| `apps/beamai_agent/src/beamai_memory_provider_compaction.erl` | built-in compaction provider (micro-compaction / summarize / drop oldest) |
 | `apps/beamai_core/src/core/beamai_memory_filter.erl` | Memory Filter (ChatClient-level entry) |
 | `apps/beamai_core/src/core/beamai_chat_client.erl` | `new/2` (filters given once), invoke dual-mode |
 | `apps/beamai_agent/src/beamai_agent_state.erl` | Agent's `memory` config resolution (`setup_memory/1`) |

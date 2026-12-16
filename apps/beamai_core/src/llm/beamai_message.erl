@@ -30,6 +30,7 @@
 -export([role/1, content/1, get_tool_calls/1, tool_call_id/1, name/1]).
 -export([content_blocks/1]).
 -export([parts/1]).
+-export([last_user_message/1]).
 
 %% === 谓词（Predicate）===
 -export([is_message/1, is_role/2]).
@@ -201,6 +202,32 @@ name(_) -> undefined.
 %%====================================================================
 %% Predicate
 %%====================================================================
+
+%% @doc 最后一条**用户**消息（没有则 undefined）
+%%
+%% 裁剪历史时用来"护住这一轮的用户原话"：长工具循环里滑动窗口第一刀就会把
+%% 这一轮的用户消息切掉，模型看不到诉求便答非所问。找到它、把它钉住即可
+%% （对照 clj-agent compaction-filter 的 `:keep-last-user?`）。
+%%
+%% 只认 `user` 角色（atom 或 binary 写法都认）；摘要类消息不是 user，不在其列。
+-spec last_user_message([message()]) -> message() | undefined.
+last_user_message(Msgs) when is_list(Msgs) ->
+    last_user_message(Msgs, undefined);
+last_user_message(_) ->
+    undefined.
+
+%% @private 倒着找（最后一条）
+last_user_message([M | Rest], Acc) ->
+    case is_user_role(M) of
+        true -> last_user_message(Rest, M);
+        false -> last_user_message(Rest, Acc)
+    end;
+last_user_message([], Acc) ->
+    Acc.
+
+%% @private user 角色判定（atom 与 binary 两种写法）
+is_user_role(#{role := Role}) -> Role =:= user orelse Role =:= <<"user">>;
+is_user_role(_) -> false.
 
 %% @doc 判断是否为合法消息
 -spec is_message(term()) -> boolean().

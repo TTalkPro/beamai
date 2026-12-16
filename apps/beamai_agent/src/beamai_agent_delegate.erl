@@ -273,7 +273,7 @@ with_parent_context(#{memory := Mem} = Cfg, Mode, Config, Args, Ctx)
     end,
     case Seed of
         [] -> Cfg;
-        _ -> Cfg#{memory => beamai_agent_seed_memory:new(Seed)}
+        _ -> Cfg#{memory => beamai_memory_provider_seed:new(Seed)}
     end;
 with_parent_context(Cfg, _Mode, _Config, _Args, _Ctx) ->
     Cfg.
@@ -298,7 +298,18 @@ forkable(Msgs) ->
 
 window(Msgs, all) -> Msgs;
 window(Msgs, N) when is_integer(N), N > 0 ->
-    lists:nthtail(max(0, length(Msgs) - N), Msgs).
+    Kept = lists:nthtail(max(0, length(Msgs) - N), Msgs),
+    %% 护住这一轮的用户原话：窗口把它切掉时按原次序补在前面（父会话此刻正停
+    %% 在一个未答的工具调用上，子 agent 仍要看得见父会话本轮的诉求）
+    case beamai_message:last_user_message(Msgs) of
+        undefined ->
+            Kept;
+        User ->
+            case lists:member(User, Kept) of
+                true -> Kept;
+                false -> [User | Kept]
+            end
+    end.
 
 %% @private 强制隔离默认值（caller 可覆盖）
 ensure_isolated(Cfg) ->

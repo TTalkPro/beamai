@@ -34,6 +34,7 @@ beamai_core 把「对话历史的存储与注入」从 ChatClient 中彻底剥�
 - [ChatMemory Behaviour（存储层）](#chatmemory-behaviour存储层)
 - [Memory Provider（策略层 / Agent 级）](#memory-provider策略层--agent-级)
 - [滑动窗口](#滑动窗口)
+- [压缩记忆（Compaction）](#压缩记忆compaction)
 - [数据流](#数据流)
 
 ---
@@ -54,6 +55,7 @@ beamai_core 把「对话历史的存储与注入」从 ChatClient 中彻底剥�
 | `beamai_chat_memory_dets` | 存储 | DETS 持久化实现（重启后按 conversation_id 恢复历史） |
 | `beamai_memory_provider` | 策略 | Provider **behaviour** + 调度 API：history/append/prepare/clear |
 | `beamai_memory_provider_default` | 策略 | 默认 provider：包一个 store，`new/2` 可带滑动窗口 |
+| `beamai_memory_provider_compaction` | 策略 | 内置压缩 provider：微压缩 → 摘要 → 丢最老 |
 | `beamai_memory_filter` | ChatClient 接入 | 单个 filter：around_chat 前置存 delta + 展开历史、后置存回复 |
 | `beamai_chat_client:new/2` | ChatClient 接入 | 构建时把 memory filter 放进 filters 列表（首位 = 最外层） |
 
@@ -164,12 +166,13 @@ beamai_memory_provider:clear(Provider, ConvId).
 
 ### 接入 Agent
 
-`beamai_agent:new/1` 的 `memory` 键支持 5 种形态：
+`beamai_agent:new/1` 的 `memory` 键支持 6 种形态：
 
 | 配置 | 效果 |
 |---|---|
 | 缺省 / `default` | 共享默认 ETS store + 无窗口（**默认就有记忆**） |
 | `{window, N}` | 共享默认 store + N 条滑动窗口 |
+| `{compaction, Opts}` | 共享默认 store + token 超限压缩（微压缩 → 摘要 → 丢最老） |
 | `{store, Handle}` | 你自己的 store + 无窗口 |
 | `{Module, Ref}` | 完全自定义 provider（须实现 `beamai_memory_provider`） |
 | `false` / `none` | 不启用记忆 |
@@ -177,6 +180,15 @@ beamai_memory_provider:clear(Provider, ConvId).
 ```erlang
 %% 最简：默认记忆，带 50 条窗口
 {ok, Agent} = beamai_agent:new(#{llm => LlmConfig, memory => {window, 50}}),
+
+%% 开箱即用压缩：超过 8000 token 才压，摘要器自动用本 agent 的 llm
+{ok, Agent1} = beamai_agent:new(#{llm => LlmConfig, memory => {compaction, 8000}}),
+
+%% 关掉摘要：只做微压缩与丢最老兜底，不额外调用摘要模型
+{ok, Agent2} = beamai_agent:new(#{
+    llm => LlmConfig,
+    memory => {compaction, #{threshold => 8000, summarizer => undefined}}
+}),
 
 %% 用自己的 store（如 DETS 持久化）
 {ok, _} = beamai_chat_memory_dets:start_link(my_mem, #{file => "data/chat.dets"}),
@@ -208,14 +220,70 @@ Provider = beamai_memory_provider_default:new(Store, 20),  %% 最近 20 条非�
 - system 消息始终保留并置于头部；
 - 非系统消息只保留最近 N 条；
 - 裁剪后丢弃落在头部的孤立 `tool` 消息（避免 tool 结果找不到对应的 tool_call）。
+- **护住最后一条用户消息**（这一轮的原话）：它在窗口外时按原次序补在窗口之前，
+  模型永远看得见本轮的诉求。长工具循环里窗口第一刀就会切掉它——切掉后模型
+  看不见诉求便答非所问（对照 clj-agent compaction-filter 的 `:keep-last-user?`）。
+  代价：视图最多比窗口多一条消息。
 
 `new/1` 等价于窗口 `infinity`，即 `prepare` 恒等返回、上下文无界。
+
+## 压缩记忆（Compaction）
+
+
+`beamai_memory_provider_compaction` 是一个开箱即用的**压缩策略层**。它不是存储
+后端：直连构造时仍然要包一个 `beamai_chat_memory` store；Agent 简写
+`{compaction, Opts}` 使用共享默认 store。底层 store 始终保存全量历史，压缩只改
+`prepare/3` 返回的发送视图。
+
+### 算法
+
+估算 token 超过 `threshold` 时按顺序降级：
+
+1. **微压缩**：把过长的 `tool` 结果截成头部 + 省略标记 + 尾部；重估后不超限则直接用。
+2. **摘要**：把 system 之后、**这一轮用户消息之前**的最大安全前缀换成一条
+   `[context-summary]` 消息。切点不会拆开 tool_call / tool_result 配对，也永远不吞
+   这一轮的用户原话（对照 clj-agent 的 `:keep-last-user?`）。摘要视图按前缀 hash 缓存，
+   同一前缀不会重复调摘要器。
+3. **丢最老**：摘要关闭 / 失败 / 摘要后仍超限时按安全段丢最老；本轮用户消息若在被丢段中，
+   会按原次序钉在头部。
+
+摘要器连续失败 `max_summary_failures`（缺省 3）次后，该会话熔断摘要，继续用
+微压缩 + 丢最老兜底；摘要成功一次即清零。
+
+### 选项
+
+Agent 简写支持 `Opts` 为 map 或直接给 threshold 整数：
+
+| 选项 | 含义 | 缺省 |
+|---|---|---|
+| `threshold` | 估算超过多少 token 才压缩 | 8000 |
+| `summarizer` | `fun((Transcript) -> SummaryText)` 或 `undefined` | Agent 简写为 auto（用本 agent 的 llm）；直连构造为 `undefined` |
+| `estimator` | `fun((Messages) -> Tokens)` | 字节数启发式 |
+| `max_transcript_tokens` | 送摘要器的前缀预算 | `max(2000, threshold / 2)` |
+| `tool_result_limit` | 单个 tool 结果截断字节上限 | 3000 |
+| `max_summary_failures` | 摘要连续失败熔断阈值 | 3 |
+
+直连构造与指定其他存储后端：
+
+```erlang
+{ok, _} = beamai_chat_memory_dets:start_link(my_mem, #{file => "data/chat.dets"}),
+Store = beamai_chat_memory_dets:handle(my_mem),
+Provider = beamai_memory_provider_compaction:new(Store, #{
+    threshold => 8000,
+    summarizer => beamai_memory_provider_compaction:chat_summarizer(LlmConfig)
+}),
+{ok, Agent} = beamai_agent:new(#{memory => Provider, llm => LlmConfig}).
+```
+
+> **摘要不是持久层**：`history/2` 仍返回全量历史；摘要缓存只影响下一次发送视图。
+> `clear/2` 会同时清历史与该会话的摘要缓存 / 失败计数。
 
 > **ChatClient 级路径当前没有窗口**：`beamai_memory_filter` 直接用 store 的全量历史替换
 > messages。需要裁剪的话，要么走 Agent 路径用 provider，要么自建一个实现
 > `beamai_chat_memory` 的 store 在 `mem_get` 时自行裁剪。
 >
-> 基于 Token 的裁剪与摘要不在 core 内，由上层实现 `beamai_memory_provider` 提供。
+> 基于窗口和 token 的裁剪都走 Agent 级 memory provider；内置压缩 provider 是
+> `beamai_memory_provider_compaction`，更复杂的策略可继续自定义。
 
 ## 数据流（ChatClient 级：带工具循环，delta 模式）
 
@@ -264,6 +332,7 @@ LLM/工具调用，provider 管跨轮历史，二者任意组合。
 | `apps/beamai_core/src/core/beamai_chat_memory_dets.erl` | DETS 持久化实现 |
 | `apps/beamai_core/src/behaviours/beamai_memory_provider.erl` | 策略层 behaviour + 调度 API |
 | `apps/beamai_core/src/core/beamai_memory_provider_default.erl` | 默认 provider（可选滑动窗口） |
+| `apps/beamai_agent/src/beamai_memory_provider_compaction.erl` | 内置压缩 provider（微压缩 / 摘要 / 丢最老） |
 | `apps/beamai_core/src/core/beamai_memory_filter.erl` | Memory Filter（ChatClient 级接入） |
 | `apps/beamai_core/src/core/beamai_chat_client.erl` | `new/2`（filters 一次性给出）、invoke 双模式 |
 | `apps/beamai_agent/src/beamai_agent_state.erl` | Agent 的 `memory` 配置解析（`setup_memory/1`） |

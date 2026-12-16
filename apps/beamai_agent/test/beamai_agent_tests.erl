@@ -1001,3 +1001,51 @@ tool_error_structured_test() ->
     %% 已结构化的 map reason 原样透传到 error 下
     E3 = beamai_agent_utils:tool_error(#{type => <<"not_found">>, message => <<"x">>}),
     ?assertEqual(#{error => #{type => <<"not_found">>, message => <<"x">>}}, E3).
+
+%%====================================================================
+%% 窗口护住这一轮的用户原话（对照 clj-agent 的 :keep-last-user?）
+%%====================================================================
+
+%% 长工具循环里窗口会切掉这一轮的用户原话 ⇒ 模型看不见诉求便答非所问。
+%% 窗口护住最后一条用户消息：原话必须仍在发出去的请求里。
+windowed_memory_keeps_turn_user_message_test() ->
+    meck:new(beamai_chat_model, [passthrough]),
+    Self = self(),
+    CallCount = counters:new(1, []),
+    meck:expect(beamai_chat_model, chat, fun(_Config, Messages, _Opts) ->
+        counters:add(CallCount, 1, 1),
+        Self ! {sent_messages, Messages},
+        case counters:get(CallCount, 1) of
+            1 ->
+                {ok, #{content => null,
+                      tool_calls => [#{id => <<"call_1">>, type => <<"function">>,
+                                      function => #{name => <<"test_tool">>,
+                                                    arguments => <<"{}">>}}],
+                      finish_reason => <<"tool_calls">>}};
+            _ ->
+                {ok, #{content => <<"done">>, finish_reason => <<"stop">>}}
+        end
+    end),
+    ChatClient0 = beamai_chat_client:new(),
+    LlmConfig = beamai_chat_model:create(mock, #{}),
+    K1 = beamai_chat_client:add_chat_model(ChatClient0, LlmConfig),
+    K2 = beamai_chat_client:add_tools(K1, [
+        #{name => <<"test_tool">>, description => <<"A test tool">>, parameters => #{},
+          handler => fun(_Args, _Ctx) -> {ok, <<"tool_output">>} end}
+    ]),
+    try
+        {ok, Agent} = beamai_agent:new(#{chat_client => K2, llm => {mock, #{}},
+                                         memory => {window, 2},
+                                         conversation_id => <<"win-conv-keep">>}),
+        {ok, _Result, _Agent1} = beamai_agent:run(Agent, <<"原话：整理家族树"/utf8>>),
+        %% 第二次调用（工具回灌之后）：窗口只剩 [assistant, tool]，
+        %% 但这一轮的用户原话必须仍在请求里
+        receive {sent_messages, _} -> ok after 5000 -> error(no_first_call) end,
+        Second = receive {sent_messages, M2} -> M2 after 5000 -> error(no_second_call) end,
+        Contents = [maps:get(content, M) || M <- Second],
+        ?assert(lists:member(<<"原话：整理家族树"/utf8>>, Contents)),
+        %% 原话在最前（按原次序）
+        ?assertEqual(<<"原话：整理家族树"/utf8>>, hd(Contents))
+    after
+        meck:unload(beamai_chat_model)
+    end.

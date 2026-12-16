@@ -46,19 +46,28 @@ isolated_by_default_test() ->
 
 forked_sees_parent_text_messages_test() ->
     Msgs = sub_messages(#{context_mode => forked,
-                          parent_memory => beamai_agent_seed_memory:new(parent_history())}),
+                          parent_memory => beamai_memory_provider_seed:new(parent_history())}),
     ?assertEqual([<<"my name is Ada">>, <<"hi Ada">>, <<"look it up">>, <<"TASK">>],
                  contents(Msgs)),
     ?assertNot(lists:any(fun(M) -> maps:is_key(tool_calls, M) end, Msgs)).
 
 forked_window_test() ->
     Msgs = sub_messages(#{context_mode => forked, parent_window => 1,
-                          parent_memory => beamai_agent_seed_memory:new(parent_history())}),
+                          parent_memory => beamai_memory_provider_seed:new(parent_history())}),
     ?assertEqual([<<"look it up">>, <<"TASK">>], contents(Msgs)).
+
+%% 父会话窗口切掉这一轮的用户原话时，原话仍要留给子 agent（对照 clj-agent 的 :keep-last-user?）
+forked_window_keeps_last_user_test() ->
+    Parent = [#{role => user, content => <<"原话：整理家族树"/utf8>>},
+              #{role => assistant, content => <<"a1">>},
+              #{role => assistant, content => <<"a2">>}],
+    Msgs = sub_messages(#{context_mode => forked, parent_window => 1,
+                          parent_memory => beamai_memory_provider_seed:new(Parent)}),
+    ?assertEqual([<<"原话：整理家族树"/utf8>>, <<"a2">>, <<"TASK">>], contents(Msgs)).
 
 delegated_behaves_like_forked_test() ->
     Msgs = sub_messages(#{context_mode => delegated,
-                          parent_memory => beamai_agent_seed_memory:new(parent_history())}),
+                          parent_memory => beamai_memory_provider_seed:new(parent_history())}),
     ?assertEqual(4, length(Msgs)).
 
 custom_mode_test() ->
@@ -68,15 +77,15 @@ custom_mode_test() ->
         [#{role => user, content => <<"custom seed">>}]
     end,
     Msgs = sub_messages(#{context_mode => F,
-                          parent_memory => beamai_agent_seed_memory:new(parent_history())}),
+                          parent_memory => beamai_memory_provider_seed:new(parent_history())}),
     ?assertEqual([<<"custom seed">>, <<"TASK">>], contents(Msgs)).
 
 explicit_sub_memory_wins_test() ->
     Msgs = sub_messages(#{context_mode => forked,
-                          parent_memory => beamai_agent_seed_memory:new(parent_history()),
+                          parent_memory => beamai_memory_provider_seed:new(parent_history()),
                           subagent => fun(_A, _C) ->
                               #{llm => {mock, #{}},
-                                memory => beamai_agent_seed_memory:new(
+                                memory => beamai_memory_provider_seed:new(
                                             [#{role => user, content => <<"own">>}])}
                           end}),
     ?assertEqual([<<"own">>, <<"TASK">>], contents(Msgs)).
