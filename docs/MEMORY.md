@@ -229,6 +229,7 @@ Provider = beamai_memory_provider_default:new(Store, 20),  %% 最近 20 条非�
 
 ## 压缩记忆（Compaction）
 
+> 3.3.0 起内置。
 
 `beamai_memory_provider_compaction` 是一个开箱即用的**压缩策略层**。它不是存储
 后端：直连构造时仍然要包一个 `beamai_chat_memory` store；Agent 简写

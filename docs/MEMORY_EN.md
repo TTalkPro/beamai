@@ -245,6 +245,7 @@ is unbounded.
 
 ## Compaction Memory
 
+> Built in as of 3.3.0.
 
 `beamai_memory_provider_compaction` is a batteries-included **compaction policy**.
 It is not a storage backend: when constructed directly, it still wraps a

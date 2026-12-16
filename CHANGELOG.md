@@ -2,7 +2,7 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 格式。
 
-## [Unreleased]
+## [3.3.0] - 2026-12-16
 
 ### Added
 
@@ -31,6 +31,7 @@
 - **compaction 护住这一轮的用户原话**（对照 clj-agent `:keep-last-user?`）：摘要路径的安全切点
   只在本轮用户消息之前；丢最老路径遇到本轮用户消息时按原次序钉在头部。摘要消息虽然用 `user`
   角色发送，但带 `compaction => summary` 标记，不会被视为“真实用户消息”。
+- 三个 OTP 应用（`beamai_core`、`beamai_llm`、`beamai_agent`）版本统一升级为 `3.3.0`。
 
 ## [3.2.1] - 2026-12-15
 
