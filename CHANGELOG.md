@@ -2,6 +2,15 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 格式。
 
+## [3.4.1] - 2026-12-17
+
+### Added
+
+- **多轮 HITL 回归判据 `resume_then_ask_again_test`**：续跑的续接循环照常带中断工具的 specs、
+  再调一次仍走暂停（两轮 resume 各记一次下发的 tools，第三轮收尾）。对齐 clj-agent 1.2.1 的
+  「resume 续跑丢前端工具」修复（happy 2026-12-17）核了一遍：这边 `interrupt_tools` 是 agent
+  常量配置、续跑路径本就带 specs，原实现即正确——补判据防止将来回归。
+
 ## [3.4.0] - 2026-12-17
 
 ### Added
