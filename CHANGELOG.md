@@ -2,6 +2,19 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 格式。
 
+## [3.4.0] - 2026-12-17
+
+### Added
+
+- **恢复载荷支持显式多模态 `content`**（借鉴 clj-agent 1.2.0 的 rich tool result 协议）：
+  `beamai_agent:resume/3` / `stream_resume/3` 的 `payload.content` 若是非空部件列表，
+  会作为被中断工具结果回给模型；`message` / `result` 的文本合成一个 text 部件放在最前。
+  不带 `content` 时行为逐字不变。
+- **`beamai_filters:image_retention_filter/1,2`**：chat 链发送视图策略，保留最近
+  `keep_last` 张匹配 tool 消息里的图片，早期图片替换成文本占位；不改历史存储、
+  不复制 base64 到事件流。看图闭环不再把前 N-1 张旧图每轮重发给模型。
+- 三个 OTP 应用（`beamai_core`、`beamai_llm`、`beamai_agent`）版本统一升级为 `3.4.0`。
+
 ## [3.3.0] - 2026-12-16
 
 ### Added

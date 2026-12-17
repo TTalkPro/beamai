@@ -136,7 +136,7 @@ resume_action(#{interrupted_tool_call := TC}, Decision, Payload) ->
         approved ->
             {execute, apply_arg_override(TC, Id, Payload)};
         reply ->
-            {result, tool_result_msg(Id, format_human_input(maps:get(message, Payload, <<>>)))};
+            {result, tool_result_msg(Id, resume_result_content(Payload))};
         rejected ->
             {result, tool_result_msg(Id, reject_text(Payload))};
         {text, T} ->
@@ -166,6 +166,32 @@ decision_kind(T) -> {text, T}.
 %% @private 构建 tool 结果消息
 tool_result_msg(Id, Content) ->
     #{role => tool, tool_call_id => Id, content => Content}.
+
+%% @private 把恢复载荷翻成 tool result content
+%%
+%% 缺省仍是文本。`content` 部件是显式多模态扩展：结果文本在前，其余部件在后。
+%% 与 handler 返回 `{parts, Parts}' 不同，这里由调用方直接给出部件列表，避免
+%% 结构化 result 被误认成部件的猜测。
+resume_result_content(Payload) ->
+    Text = result_text(maps:get(message, Payload,
+                                  maps:get(result, Payload, <<>>))),
+    case content_parts(maps:get(content, Payload, undefined)) of
+        [] -> Text;
+        Parts -> [#{type => text, text => Text} | Parts]
+    end.
+
+%% @private 只认非空的部件列表；普通 JSON 数组仍走文本路径
+content_parts(Parts) when is_list(Parts), Parts =/= [] ->
+    case lists:all(fun(P) -> is_map(P) andalso maps:is_key(type, P) end, Parts) of
+        true -> Parts;
+        false -> []
+    end;
+content_parts(_) ->
+    [].
+
+%% @private resume 结果的人类可读文本
+result_text(V) when is_binary(V) -> V;
+result_text(V) -> format_human_input(V).
 
 %% @private 拒绝语（可带理由）
 reject_text(#{message := R}) when is_binary(R), R =/= <<>> ->

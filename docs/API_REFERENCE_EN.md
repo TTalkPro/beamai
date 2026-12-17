@@ -589,6 +589,10 @@ Composes and runs the onion chain for one phase.
 -spec safeguard_filter([binary()], map()) -> beamai_filter:filter().
 -spec tool_availability_filter(fun((binary()) -> boolean())) ->
     beamai_filter:filter().
+
+-spec image_retention_filter(map()) -> beamai_filter:filter().
+-spec image_retention_filter(pos_integer(), [binary()]) ->
+    beamai_filter:filter().
 -spec validation_turn_filter(fun((map()) -> ok | {invalid, term()}),
                              non_neg_integer()) ->
     beamai_filter:filter().
@@ -610,6 +614,7 @@ Composes and runs the onion chain for one phase.
 | `approval_filter/1` | tool | Rejects sensitive tools when the predicate returns `false` (non-interactive) |
 | `safeguard_filter/1,2` | chat | Substring pre-filter on a sensitive word list; short-circuits the LLM call |
 | `tool_availability_filter/1` | chat | Removes temporarily unavailable tools from this round's advertisement |
+| `image_retention_filter/1,2` | chat | Keeps only the newest tool-result images in the send view; older images become text placeholders |
 | `validation_turn_filter/2` | turn | Re-enter the loop when the final answer fails a predicate; up to N retries |
 | `schema_validation_turn_filter/2,3` | turn | JSON Schema specialization of the above |
 | `token_redact_filter/2` | token_transform | Stateless per-token regex replacement |

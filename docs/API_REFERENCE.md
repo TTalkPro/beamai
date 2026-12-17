@@ -694,6 +694,11 @@ filter 列表位置决定洋葱层序：靠前 = 外层（前置先执行、后�
 -spec tool_availability_filter(fun((binary()) -> boolean())) ->
     beamai_filter:filter().
 
+%% chat 链工具图片保留（只留最近 N 张，早期图换成文本占位）
+-spec image_retention_filter(map()) -> beamai_filter:filter().
+-spec image_retention_filter(pos_integer(), [binary()]) ->
+    beamai_filter:filter().
+
 %% turn 链最终答案校验
 -spec validation_turn_filter(
     fun((map()) -> ok | {invalid, term()}),

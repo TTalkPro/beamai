@@ -321,6 +321,7 @@ K = beamai:chat_client(#{}, [
 | `logging_filter()` | turn/chat/tool | 三链各记一对 debug 日志。放列表首位记全景；放在某 filter 之后则只看得到那层之内的改写 |
 | `safeguard_filter(Words)` / `(Words, Opts)` | chat | 敏感词命中即短路，不调 LLM，返回 `finish_reason=content_filtered` 的答复。Opts：`failure_response`、`case_sensitive`（缺省 `false`） |
 | `tool_availability_filter(Available)` | chat | 每次广播前按 `Available(Name)` 过滤暂时不可用的工具；不改注册，也不改历史 |
+| `image_retention_filter(Opts)` / `(KeepLast, Tools)` | chat | 工具结果图片的发送视图保留策略：只留最近 `keep_last` 张，早期图换成文本占位；不改历史 |
 | `timeout_filter(Ms)` | tool | 单个工具执行墙钟超时 → `{error, timeout}`（归类 transient） |
 | `approval_filter(ApproveFun)` | tool | 仅拦 `sensitive => true` 的工具；拒绝结果作正常工具结果回模型。非交互式——交互式审批用 callbacks 的 `on_tool_call` |
 | `validation_turn_filter(ValidateFun, MaxRetries)` | turn | 最终答案校验，不合格把原因作反馈重入循环；耗尽则原样返回 |
@@ -350,6 +351,17 @@ end)]).
 
 `Available` 返回 `false` 的工具只从本轮 `opts.tools` 中移除；注册表、历史消息都不改。
 适用于 MCP 连接冷却这类「这一轮先不给模型看，但稍后恢复」的场景。
+
+### image_retention_filter：看图闭环的历史成本
+
+```erlang
+K = beamai:chat_client(#{}, [beamai_filters:image_retention_filter(#{keep_last => 1})]).
+```
+
+前端工具每轮渲染一张截图时，历史里的旧图会在每次 LLM 调用重复消耗 token。这个
+chat filter 只改请求视图：匹配 `tools`（不填则所有 tool 消息）中的历史图片按出现序
+编号，只保留最近 `keep_last` 张，早期图片替换成 `[image from round N omitted]`。
+存储、工具事件和下游持久化看到的内容不变。
 
 ### schema_validation_turn_filter：结构化输出自纠
 

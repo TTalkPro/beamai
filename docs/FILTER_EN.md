@@ -311,6 +311,7 @@ item-by-item trade-offs are in `design/spring_advisor_alignment.md`.)
 | `logging_filter()` | turn/chat/tool | One pair of debug logs each for turn/chat/tool. Put it first in the list for the full picture; placed after another filter it only sees rewrites made inside that layer |
 | `safeguard_filter(Words)` / `(Words, Opts)` | chat | Short-circuits on a sensitive-word hit without calling the LLM, returning a reply with `finish_reason=content_filtered`. Opts: `failure_response`, `case_sensitive` (default `false`) |
 | `tool_availability_filter(Available)` | chat | Removes temporarily unavailable tools from each advertisement using `Available(Name)`; changes neither the registry nor history |
+| `image_retention_filter(Opts)` / `(KeepLast, Tools)` | chat | Send-view retention policy for tool-result images: keeps only the newest `keep_last` images and replaces older ones with text placeholders; changes neither storage nor tool events |
 | `timeout_filter(Ms)` | tool | Wall-clock timeout for a single tool execution → `{error, timeout}` (classified transient) |
 | `approval_filter(ApproveFun)` | tool | Only intercepts tools marked `sensitive => true`; a rejection goes back to the model as a normal tool result. Non-interactive — for interactive approval use the `on_tool_call` callback |
 | `validation_turn_filter(ValidateFun, MaxRetries)` | turn | Validates the final answer; on failure the reason is fed back and the loop re-entered; returns as-is once retries are exhausted |
@@ -343,6 +344,19 @@ end)]).
 A tool whose `Available` predicate returns `false` is only removed from this round's
 `opts.tools`; neither the registry nor the history changes. This fits MCP connection
 cooldowns: the tool is invisible this round, not permanently disabled.
+
+### image_retention_filter: historical cost of screenshot loops
+
+```erlang
+K = beamai:chat_client(#{}, [beamai_filters:image_retention_filter(#{keep_last => 1})]).
+```
+
+When a frontend tool renders a screenshot every turn, older images in history are
+resent to the LLM on every call. This chat filter changes only the request view:
+matching tool messages (all of them when `tools` is omitted) are numbered in image
+order, only the newest `keep_last` images are kept, and earlier ones become
+`[image from round N omitted]`. Storage, tool events, and downstream persistence
+still see the original content.
 
 ### schema_validation_turn_filter: self-correcting structured output
 

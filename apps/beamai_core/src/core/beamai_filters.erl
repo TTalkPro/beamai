@@ -4,7 +4,8 @@
 %%% 对照 clj-agent filter-chain-design.md §3。均为纯构造器，返回 beamai_filter
 %%% 的 filter map，构建 ChatClient 时经 beamai_chat_client:new/2 的 filters 列表一次性给出。
 %%%
-%%%   chat 链：safeguard_filter/1,2、tool_availability_filter/1
+%%%   chat 链：safeguard_filter/1,2、tool_availability_filter/1、
+%%%           image_retention_filter/1,2
 %%%   tool 链：timeout_filter/1、approval_filter/1
 %%%   turn 链：validation_turn_filter/2、schema_validation_turn_filter/2,3
 %%%   三链通吃：logging_filter/0
@@ -20,7 +21,8 @@
          validation_turn_filter/2, validation_turn_filter/3,
          schema_validation_turn_filter/2, schema_validation_turn_filter/3,
          token_redact_filter/2, hold_release_filter/1,
-         tool_availability_filter/1]).
+         tool_availability_filter/1, image_retention_filter/1,
+         image_retention_filter/2]).
 
 %% 敏感词命中时的缺省答复（对照 Spring AI SafeGuardAdvisor 的 DEFAULT_FAILURE_RESPONSE）
 -define(DEFAULT_SAFEGUARD_RESPONSE,
@@ -118,6 +120,97 @@ turn_outcome(_) ->
 %%====================================================================
 %% chat 链
 %%====================================================================
+
+%% @doc 历史工具图片保留 filter（chat 链）：只改发给模型的请求视图，不改存储
+%%
+%% 看图闭环里，前端工具每轮都可能回一张截图。若历史中原样保留所有图片，
+%% 第 N 轮会把前 N-1 张旧图一起重发。本 filter 把匹配 tool 消息中的较早图片
+%% 替换为文本占位，只保留最近 KeepLast 张。
+%%
+%% Opts：
+%% - `keep_last` —— 保留的最近图片数，缺省 1
+%% - `tools` —— 允许匹配的工具名列表；undefined / [] 表示所有 tool 消息
+%%
+%% 占位编号按全请求内的匹配图片出现序递增，保证跨多轮重放时稳定可读。
+-spec image_retention_filter(map()) -> beamai_filter:filter().
+image_retention_filter(Opts) when is_map(Opts) ->
+    KeepLast = maps:get(keep_last, Opts, 1),
+    true = is_integer(KeepLast) andalso KeepLast > 0,
+    Tools = maps:get(tools, Opts, []),
+    beamai_filter:new(<<"image_retention">>, #{
+        around_chat => fun(#{messages := Msgs} = Req, _FCtx, Next) ->
+            Next(Req#{messages => retain_images(Msgs, KeepLast, Tools)})
+        end
+    }).
+
+-spec image_retention_filter(pos_integer(), [binary()]) -> beamai_filter:filter().
+image_retention_filter(KeepLast, Tools) ->
+    image_retention_filter(#{keep_last => KeepLast, tools => Tools}).
+
+%% @private 按出现序保留最后 KeepLast 张图片；早期图替换为文本占位
+retain_images(Msgs, KeepLast, Tools) ->
+    Total = count_images(Msgs, Tools),
+    Cutoff = Total - KeepLast,
+    case Cutoff =< 0 of
+        true -> Msgs;
+        false -> replace_old_images(Msgs, Tools, Cutoff, 0, [])
+    end.
+
+count_images([], _Tools) -> 0;
+count_images([#{role := tool, content := Parts} = M | Rest], Tools) ->
+    case is_list(Parts) of
+        true ->
+            Matching = match_tool(Tools, M),
+            Count = length([P || P <- Parts, is_map(P), image_part(P), Matching]),
+            Count + count_images(Rest, Tools);
+        false ->
+            count_images(Rest, Tools)
+    end;
+count_images([_ | Rest], Tools) ->
+    count_images(Rest, Tools).
+
+replace_old_images([], _Tools, _Cutoff, _N, Acc) ->
+    lists:reverse(Acc);
+replace_old_images([#{role := tool, content := Parts} = M | Rest], Tools,
+                   Cutoff, N0, Acc) ->
+    case match_tool(Tools, M) andalso is_list(Parts) of
+        false ->
+            replace_old_images(Rest, Tools, Cutoff, N0, [M | Acc]);
+        true ->
+            {NewParts, N} = replace_parts(Parts, Cutoff, N0, []),
+            replace_old_images(Rest, Tools, Cutoff, N, [M#{content => NewParts} | Acc])
+    end;
+replace_old_images([M | Rest], Tools, Cutoff, N, Acc) ->
+    replace_old_images(Rest, Tools, Cutoff, N, [M | Acc]).
+
+%% @private 部件保留原序；图片按 N 编号，早于 Cutoff 的替换为占位
+replace_parts([], _Cutoff, N, Acc) ->
+    {lists:reverse(Acc), N};
+replace_parts([P | Rest], Cutoff, N0, Acc) ->
+    case image_part(P) of
+        false ->
+            replace_parts(Rest, Cutoff, N0, [P | Acc]);
+        true ->
+            N = N0 + 1,
+            NewP = case N =< Cutoff of
+                true ->
+                    Placeholder = iolist_to_binary(
+                        ["[image from round ", integer_to_binary(N), " omitted]"]),
+                    #{type => text, text => Placeholder};
+                false -> P
+            end,
+            replace_parts(Rest, Cutoff, N, [NewP | Acc])
+    end.
+
+%% @private 文本部件的顺序在无图时保持不变；有图时文本仍按原序保留
+match_tool([], _M) -> true;
+match_tool(Tools, #{name := Name}) -> lists:member(Name, Tools);
+match_tool(Tools, #{<<"name">> := Name}) -> lists:member(Name, Tools);
+match_tool(_Tools, _M) -> false.
+
+image_part(#{type := image}) -> true;
+image_part(#{<<"type">> := <<"image">>}) -> true;
+image_part(_) -> false.
 
 %% @doc 敏感词拦截 filter（chat 链）：命中即短路，不调用 LLM
 %%

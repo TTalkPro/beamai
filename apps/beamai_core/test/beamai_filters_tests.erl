@@ -164,3 +164,64 @@ safeguard_scans_content_blocks_test() ->
     after
         meck:unload(beamai_chat_model)
     end.
+
+%%====================================================================
+%% image retention（chat 链）
+%%====================================================================
+
+image_retention_keeps_last_test() ->
+    FirstImage = #{type => image,
+                   source => #{type => base64, media_type => <<"image/png">>,
+                               data => <<"first">>}},
+    LastImage = #{type => image,
+                  source => #{type => base64, media_type => <<"image/png">>,
+                              data => <<"last">>}},
+    Msgs = [#{role => tool, name => <<"inspect">>, tool_call_id => <<"c1">>,
+              content => [#{type => text, text => <<"one">>}, FirstImage]},
+            #{role => tool, name => <<"inspect">>, tool_call_id => <<"c2">>,
+              content => [#{type => text, text => <<"two">>}, LastImage]}],
+    {K, Captured} = capture_chat_client([beamai_filters:image_retention_filter(#{})]),
+    try
+        {ok, _Resp, _} = beamai_chat_client:invoke_chat(K, Msgs, #{}),
+        [Sent] = Captured(),
+        [#{content := SentParts}, #{content := SentParts2}] = Sent,
+        ?assertEqual(#{type => text,
+                       text => <<"[image from round 1 omitted]">>},
+                     lists:nth(2, SentParts)),
+        ?assertEqual(LastImage, lists:nth(2, SentParts2))
+    after
+        meck:unload(beamai_chat_model)
+    end.
+
+image_retention_tool_scoping_test() ->
+    Image = #{type => image,
+              source => #{type => base64, media_type => <<"image/png">>,
+                          data => <<"unchanged">>}},
+    Msgs = [#{role => tool, name => <<"other">>, tool_call_id => <<"c1">>,
+              content => [Image]}],
+    {K, Captured} = capture_chat_client(
+        [beamai_filters:image_retention_filter(#{tools => [<<"inspect">>]})]),
+    try
+        {ok, _Resp, _} = beamai_chat_client:invoke_chat(K, Msgs, #{}),
+        [Sent] = Captured(),
+        [#{content := SentParts}] = Sent,
+        ?assertEqual([Image], SentParts)
+    after
+        meck:unload(beamai_chat_model)
+    end.
+
+%% @private mock 捕获 chat 请求；Captured/0 返回发给 LLM 的消息
+capture_chat_client(Filters) ->
+    CC = counters:new(1, []),
+    meck:new(beamai_chat_model, [passthrough]),
+    meck:expect(beamai_chat_model, chat, fun(_C, _M, _O) ->
+        counters:add(CC, 1, 1),
+        {ok, #{content => <<"ok">>, finish_reason => <<"stop">>}}
+    end),
+    K = beamai_chat_client:add_chat_model(beamai_chat_client:new(#{}, Filters),
+                                  beamai_chat_model:create(mock, #{})),
+    Captured = fun() ->
+        [Msgs || {_Pid, {_M, chat, [_C, Msgs, _O]}, _R}
+                     <- meck:history(beamai_chat_model)]
+    end,
+    {K, Captured}.

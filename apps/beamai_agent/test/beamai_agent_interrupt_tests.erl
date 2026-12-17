@@ -86,6 +86,30 @@ build_resume_messages_test() ->
     ?assertEqual(<<"c1">>, maps:get(tool_call_id, Msg)),
     ?assertEqual(<<"yes, approved">>, maps:get(content, Msg)).
 
+%% 前端工具可以显式带回多模态 content；result/message 文本在前，部件在后
+resume_action_multimodal_content_test() ->
+    IntState = #{
+        interrupted_tool_call => #{id => <<"c1">>, function => #{name => <<"inspect">>}}
+    },
+    Parts = [#{type => image,
+               source => #{type => base64, media_type => <<"image/png">>,
+                           data => <<"aW1n">>}}],
+    {result, Msg} = beamai_agent_interrupt:resume_action(
+        IntState, <<"reply">>, #{message => <<"done">>, content => Parts}),
+    ?assertEqual(tool, maps:get(role, Msg)),
+    ?assertEqual(<<"c1">>, maps:get(tool_call_id, Msg)),
+    ?assertEqual([#{type => text, text => <<"done">>} | Parts],
+                 maps:get(content, Msg)).
+
+%% 普通文字结果保持 binary，不因新增可选字段升成部件列表
+resume_action_plain_content_test() ->
+    IntState = #{
+        interrupted_tool_call => #{id => <<"c1">>, function => #{name => <<"ask">>}}
+    },
+    {result, Msg} = beamai_agent_interrupt:resume_action(
+        IntState, <<"reply">>, #{message => <<"plain">>, content => []}),
+    ?assertEqual(<<"plain">>, maps:get(content, Msg)).
+
 validate_resume_input_test() ->
     IntState = #{status => interrupted},
     ?assertEqual(ok, beamai_agent_interrupt:validate_resume_input(IntState, <<"input">>)),
