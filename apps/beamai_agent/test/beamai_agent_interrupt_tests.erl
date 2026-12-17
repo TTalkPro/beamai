@@ -405,6 +405,48 @@ resume_does_not_stream_test() ->
         meck:unload(beamai_chat_model)
     end.
 
+%% 续跑之后模型还要能再调同一把中断工具：「检查 → 改 → 再检查」的第二轮。
+%% resume 的续接循环必须照常带着中断工具的 specs（看不见就永远不会被调），
+%% 且再调一次仍走暂停——两轮都这样，最后才收尾。
+resume_then_ask_again_test() ->
+    Self = self(),
+    CallCount = counters:new(1, []),
+    meck:new(beamai_chat_model, [passthrough]),
+    Ask = fun(Id) -> #{id => Id, type => <<"function">>,
+                       function => #{name => <<"ask_human">>, arguments => <<"{}">>}} end,
+    meck:expect(beamai_chat_model, chat, fun(_C, _M, Opts) ->
+        counters:add(CallCount, 1, 1),
+        Self ! {tools_sent, maps:get(tools, Opts, [])},
+        N = counters:get(CallCount, 1),
+        case N of
+            3 -> {ok, #{content => <<"Done">>, finish_reason => <<"stop">>}};
+            _ -> {ok, #{content => null,
+                        tool_calls => [Ask(list_to_binary("call_" ++ integer_to_list(N)))],
+                        finish_reason => <<"tool_calls">>}}
+        end
+    end),
+    try
+        {ok, Agent} = interrupt_agent(#{}),
+        {interrupt, _I1, Agent1} = beamai_agent:run(Agent, <<"go">>),
+        ?assert(lists:member(<<"ask_human">>, advertised_names(recv_tools()))),
+        {interrupt, _I2, Agent2} = beamai_agent:resume(Agent1, <<"reply">>,
+                                                       #{message => <<"round 1">>}),
+        ?assert(lists:member(<<"ask_human">>, advertised_names(recv_tools()))),
+        {ok, Result, _Agent3} = beamai_agent:resume(Agent2, <<"reply">>,
+                                                    #{message => <<"round 2">>}),
+        ?assertEqual(<<"Done">>, maps:get(content, Result)),
+        ?assertNot(beamai_agent:is_interrupted(_Agent3)),
+        ?assert(lists:member(<<"ask_human">>, advertised_names(recv_tools())))
+    after
+        meck:unload(beamai_chat_model)
+    end.
+
+recv_tools() ->
+    receive {tools_sent, Tools} -> Tools after 1000 -> timeout end.
+
+advertised_names(Specs) ->
+    [maps:get(name, F) || #{function := F} <- Specs].
+
 %% resume/4 是底层入口：直接给 stream_token_handler 也能流（不经 on_token 桥接）
 resume_4_accepts_stream_handler_test() ->
     ok = mock_interrupt_then_answer(),
