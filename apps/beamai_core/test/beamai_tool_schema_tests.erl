@@ -527,6 +527,21 @@ integer_coercion_test_() ->
           ?assert(erlang:monotonic_time(millisecond) - T0 < 1000)
       end}].
 
+json_body_big_float_test_() ->
+    %% JSON 正文里的 9007199254740993.0：parse_args 走 beamai_json:decode/1，
+    %% 解码时就按原文精确成整数，与字符串 "9007199254740993.0" 同一条路径
+    N = fun(Body) -> num(<<"n">>, maps:get(<<"n">>, beamai_json:decode(Body))) end,
+    [?_assertEqual({ok, 9007199254740993}, N(<<"{\"n\": 9007199254740993.0}">>)),
+     ?_assertEqual({ok, 9007199254740993}, N(<<"{\"n\": 9.007199254740993e15}">>)),
+     ?_assertEqual({ok, 1000}, N(<<"{\"n\": 1e3}">>)),
+     ?_assertMatch({error, <<"n: "/utf8, _/binary>>}, N(<<"{\"n\": 9007199254740993.5}">>)),
+     {"工具调用路径（arguments 是 JSON 字符串）",
+      ?_assertMatch({_, <<"num">>, #{<<"n">> := 9007199254740993}},
+                    beamai_tool:parse_tool_call(
+                      #{<<"id">> => <<"c1">>,
+                        <<"function">> => #{<<"name">> => <<"num">>,
+                                            <<"arguments">> => <<"{\"n\": 9007199254740993.0}">>}}))}].
+
 float_coercion_test_() ->
     X = fun(V) -> num(<<"x">>, V) end,
     [?_assertEqual({ok, 1000.0}, X(<<"1e3">>)),

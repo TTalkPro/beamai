@@ -378,7 +378,7 @@ strip_cr(Line) ->
 %% @private 安全解析 JSON
 -spec safe_decode_json(binary()) -> map() | skip.
 safe_decode_json(Json) ->
-    try json:decode(Json)
+    try beamai_json:decode(Json)
     catch _:_ -> skip
     end.
 

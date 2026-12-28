@@ -96,7 +96,7 @@ ensure_binary(V) -> to_binary(V).
 -spec parse_json(binary() | map()) -> map().
 parse_json(Map) when is_map(Map) -> Map;
 parse_json(Bin) when is_binary(Bin), byte_size(Bin) > 0 ->
-    try json:decode(Bin) of
+    try beamai_json:decode(Bin) of
         Result when is_map(Result) -> Result;
         _ -> #{}
     catch _:_ -> #{}
@@ -131,7 +131,7 @@ encode_body(Body) -> to_binary(Body).
 decode_json_response(Body) when is_binary(Body), byte_size(Body) > 0 ->
     %% 旧的 jsx 实现先 is_json/1 验证再解码，等于解析两遍；OTP 的 json 模块也没有
     %% is_json 对应物。直接试解码、失败回落原值，语义等价且只解析一遍。
-    try json:decode(Body)
+    try beamai_json:decode(Body)
     catch _:_ -> Body
     end;
 decode_json_response(Body) ->

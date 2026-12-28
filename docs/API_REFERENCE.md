@@ -37,6 +37,7 @@
     - [beamai_utils](#beamai_utils)
     - [beamai_sse](#beamai_sse)
     - [beamai_jsonrpc](#beamai_jsonrpc)
+    - [beamai_json](#beamai_json)
     - [beamai_id](#beamai_id)
 - [beamai_llm - LLM 客户端](#beamai_llm---llm-客户端)
   - [Chat Model：beamai_chat_model](#chat-modelbeamai_chat_model)
@@ -542,7 +543,9 @@ ChatClient 是基础设施层，负责工具注册、LLM 服务配置、Filter �
 boolean 接受字符串形式，string / array / object 不做深转；未知键保留。
 
 3.2.1 起，数字串按精确十进制解析：integer 字段整数值不经浮点、不截断；`"1e3"` 可用于
-integer / float / number；超过 2^53 的 JSON 浮点整数拒绝。强转和校验不从输入新建 atom。
+integer / float / number。3.5.0 起，JSON 里大整数值的浮点字面量（`9007199254740993.0`）
+由 [beamai_json](#beamai_json) 解成精确整数，不再被拒；解码后仍是浮点的超大数
+（只可能来自调用方自建的 map）才拒绝。强转和校验不从输入新建 atom。
 
 ### 工具 Schema 方言：beamai_tool_dialect
 
@@ -1489,6 +1492,9 @@ Agent 与各模块共用的通用工具函数（时间戳、二进制、JSON 编
 -spec format_error(binary(), term()) -> binary().
 ```
 
+> `parse_json/1` 与 `decode_json_response/1` 走 [beamai_json](#beamai_json) 的精确十进制解码：
+> 大整数值的浮点字面量（`9007199254740993.0`）解成精确整数，不再丢精度。
+
 #### beamai_sse
 
 SSE 解析与编码。
@@ -1536,6 +1542,52 @@ JSON-RPC 2.0 编解码与标准错误构造。
 -spec internal_error(term()) -> map().
 -spec custom_error(term(), integer(), binary(), term()) -> map().
 ```
+
+#### beamai_json
+
+精确十进制版 JSON 解码与数字解析。与 `json:decode/1` 语义一致（同样的错误、同样拒绝尾随非空白），
+只把浮点回调换成精确十进制解析：|x| ≥ 2^53 且原文是整数值（`9007199254740993.0`、
+`9.007199254740993e15`、`1e20`）解成精确整数；其余浮点照旧 `binary_to_float/1`（逐位相同）。
+整数回调不动，纯整数仍走 OTP 的 `binary_to_integer/1`。
+
+```erlang
+%% 解码 JSON（与 json:decode/1 同语义，只是不让大整数值的浮点字面量丢精度）
+-spec decode(binary()) -> term().
+
+%% 数字串 → 精确十进制
+%% 语法 [+-]?\d+(\.\d+)?([eE][+-]?\d+)?
+-spec parse_decimal(binary()) -> {ok, decimal()} | {error, type | too_long | exp_range}.
+
+%% 整数值 → {ok, Integer}；有非零小数部分 ⇒ error（绝不截断）
+-spec decimal_to_integer(decimal()) -> {ok, integer()} | error.
+
+%% 解析上限（防 "1e999999999" 一类输入）
+-spec max_number_chars() -> pos_integer().
+-spec max_exponent() -> pos_integer().
+```
+
+```erlang
+-type decimal() :: #{
+    mantissa := integer(),
+    exp10 := integer(),
+    plain := boolean(),
+    text := binary()
+}.
+```
+
+示例：
+
+```erlang
+%% 9007199254740993（不是 9007199254740992）
+beamai_json:decode(<<"9007199254740993.0">>).
+
+%% #{<<"a">> => 9007199254740993}
+beamai_json:decode(<<"{\"a\":9007199254740993.0}">>).
+```
+
+> 框架内部的工具参数解析（`beamai_tool:parse_tool_call/1`）、流式 / 非流式响应解码、
+> `beamai_utils:parse_json/1` / `decode_json_response/1`、JSON-RPC 入口
+> `beamai_jsonrpc:decode/1`（MCP / A2A）都已改走本模块。
 
 #### beamai_id
 

@@ -46,6 +46,11 @@ integer values do not pass through floating point and are never truncated;
 float / number accepts scientific notation and rejects overflow. Argument keys
 only look up existing atoms, so input cannot grow the atom table.
 
+From 3.5.0, JSON float literals in tool arguments are decoded with exact decimal
+arithmetic (`beamai_json`): a float literal that denotes a large integer
+(`9007199254740993.0`) decodes to the exact integer instead of being rejected
+as "outside +/-2^53".
+
 ## Tool Name Rules
 
 Tool names must match `^[a-zA-Z0-9_-]{1,64}$` (the intersection of the OpenAI

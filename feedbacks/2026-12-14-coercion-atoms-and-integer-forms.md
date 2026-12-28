@@ -32,3 +32,21 @@ atom：5000 次调用、每次一个新枚举值 + 新键，atom 数增加 0—�
 - beamai_extra 四处同改（见其 CHANGELOG）。
 - 测试：`beamai_tool_schema_tests` 的 `integer_coercion_test_` / `float_coercion_test_` / `no_atom_growth_test`；
   beamai_extra `beamai_mcp_param_header_tests:no_atom_growth_from_remote_schema_test`（变异验证：旧代码红）。
+
+## 追加反馈（2026-12-27）：JSON 浮点不必走 ±2^53
+
+> On the JSON float side, you may not need the ±2^53 limit at all: json:decode/3 takes a decoders map, and its float callback gets the raw number text … Worth checking that the integer callback is left alone so plain ints stay on the fast binary_to_integer/1 path.
+
+实测（OTP 28）：回调拿到的是 json 规范过的原文（`1e3` → `<<"1.0e3">>`、`-2E+5` → `<<"-2.0e+5">>`），精确十进制解析照样认；
+`json:decode/3` 返回剩余字节，尾随非空白要自己报错（`json:decode/1` 报 `invalid_byte`）。
+
+处理（已随 3.5.0 发版，见 CHANGELOG [3.5.0]）：
+
+- 新模块 `beamai_json`：`decode/1` 只传 `float` 回调（`integer` 不传，纯整数走默认 `binary_to_integer/1`）；
+  回调先 `binary_to_float/1`，|x| < 2^53 直接返回（快路径、与默认逐位相同），否则用 `parse_decimal/1` 精确成整数，
+  有非零小数 / 超过长度上限则仍给浮点。`parse_decimal/1` 从 `beamai_tool_schema` 挪过来，字符串与 JSON 数字共用。
+- 改走它的解码点：`beamai_tool` 的 `parse_args`、`beamai_utils:parse_json/1` / `decode_json_response/1`、
+  `beamai_jsonrpc:decode/1`（MCP / A2A 入口）、`beamai_llm_provider_common`（Anthropic 流式 `input_json`）、`beamai_llm_http_client`（SSE 块）、`beamai_llm_response_parser`。
+- ±2^53 没有全删：`beamai_tool_schema` 对仍是浮点的大数照旧拒绝，因为调用方可能直接传 map，或用默认解码器自己解过 JSON。
+- 测试：`beamai_json_tests`（大数精确、普通浮点与 `json:decode/1` 逐位相同、整数回调不动、错误一致）；
+  `beamai_tool_schema_tests:json_body_big_float_test_`（含 `parse_tool_call/1` 路径；旧代码下会报「超出可精确表示的整数范围」）。

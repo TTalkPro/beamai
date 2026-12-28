@@ -877,7 +877,7 @@ normalize_finish_reason_dashscope(_) -> unknown.
 
 %% @private 安全解码 JSON
 safe_decode_json(Bin) when is_binary(Bin) ->
-    try json:decode(Bin)
+    try beamai_json:decode(Bin)
     catch _:_ -> #{}
     end;
 safe_decode_json(_) -> #{}.

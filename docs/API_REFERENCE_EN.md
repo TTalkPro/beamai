@@ -449,7 +449,10 @@ array, and object are not converted deeply. Unknown keys are preserved.
 
 Since 3.2.1, numeric strings are parsed as exact decimal values: integer fields accept
 integral strings without going through floating point or truncation; `"1e3"` is accepted
-for integer / float / number; JSON floats above 2^53 are rejected for integer fields.
+for integer / float / number. Since 3.5.0, JSON float literals that denote large
+integers (`9007199254740993.0`) are decoded to the exact integer by
+[beamai_json](#beamai_json) and are no longer rejected; only values that are still
+floats after decoding (i.e. hand-built maps passed in by the caller) are rejected.
 Coercion and validation never create atoms from input.
 
 ### Tool Schema Dialect: beamai_tool_dialect
@@ -1098,6 +1101,10 @@ Generic helpers shared by the Agent layer.
 -spec format_error(binary(), term()) -> binary().
 ```
 
+> `parse_json/1` and `decode_json_response/1` use the exact-decimal decoder of
+> [beamai_json](#beamai_json): float literals that denote large integers
+> (`9007199254740993.0`) decode to the exact integer instead of losing precision.
+
 #### beamai_sse
 
 Server-Sent Events parser/encoder used by every streaming provider.
@@ -1136,6 +1143,58 @@ JSON-RPC 2.0 message encode/decode.
 -spec internal_error(term()) -> map().
 -spec custom_error(term(), integer(), binary(), term()) -> map().
 ```
+
+#### beamai_json
+
+Exact-decimal JSON decoding and number parsing. Same semantics as `json:decode/1`
+(same errors, trailing non-whitespace still rejected); only the float callback is
+replaced by exact decimal parsing: values with |x| >= 2^53 whose literal is an
+integer (`9007199254740993.0`, `9.007199254740993e15`, `1e20`) decode to the exact
+integer; every other float stays `binary_to_float/1` (bit-identical). The integer
+callback is untouched — plain integer literals still take OTP's
+`binary_to_integer/1` fast path.
+
+```erlang
+%% Decode JSON (same semantics as json:decode/1, without precision loss on
+%% large-integer float literals)
+-spec decode(binary()) -> term().
+
+%% Number string -> exact decimal
+%% syntax [+-]?\d+(\.\d+)?([eE][+-]?\d+)?
+-spec parse_decimal(binary()) -> {ok, decimal()} | {error, type | too_long | exp_range}.
+
+%% Integral value -> {ok, Integer}; a non-zero fractional part is an error
+%% (never truncated)
+-spec decimal_to_integer(decimal()) -> {ok, integer()} | error.
+
+%% Parsing limits (guards against inputs like "1e999999999")
+-spec max_number_chars() -> pos_integer().
+-spec max_exponent() -> pos_integer().
+```
+
+```erlang
+-type decimal() :: #{
+    mantissa := integer(),
+    exp10 := integer(),
+    plain := boolean(),
+    text := binary()
+}.
+```
+
+Examples:
+
+```erlang
+%% 9007199254740993 (not 9007199254740992)
+beamai_json:decode(<<"9007199254740993.0">>).
+
+%% #{<<"a">> => 9007199254740993}
+beamai_json:decode(<<"{\"a\":9007199254740993.0}">>).
+```
+
+> Tool argument parsing (`beamai_tool:parse_tool_call/1`), streaming and
+> non-streaming response decoding, `beamai_utils:parse_json/1` /
+> `decode_json_response/1`, and the JSON-RPC entry point
+> `beamai_jsonrpc:decode/1` (MCP / A2A) all go through this module.
 
 #### beamai_id
 

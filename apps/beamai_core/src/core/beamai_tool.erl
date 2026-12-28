@@ -911,9 +911,11 @@ extract_args(#{arguments := A}) -> parse_args(A);
 extract_args(_) -> #{}.
 
 %% @private 解析参数（JSON 字符串或已解码的 map）
+%%
+%% beamai_json:decode/1：大整数值的浮点字面量（9007199254740993.0）按原文精确成整数
 parse_args(Args) when is_map(Args) -> Args;
 parse_args(Args) when is_binary(Args) ->
-    try json:decode(Args)
+    try beamai_json:decode(Args)
     catch _:_ -> #{<<"raw">> => Args}
     end;
 parse_args(_) -> #{}.

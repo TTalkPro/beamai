@@ -125,7 +125,8 @@ encode_error(Id, Code, Message, Data) ->
 -spec decode(binary()) -> {ok, map() | {batch, [map()]}} | {error, term()}.
 decode(JsonBin) ->
     try
-        case json:decode(JsonBin) of
+        %% beamai_json：params 里大整数值的浮点字面量（9007199254740993.0）不丢精度
+        case beamai_json:decode(JsonBin) of
             Msgs when is_list(Msgs) ->
                 {ok, {batch, Msgs}};
             Msg when is_map(Msg) ->

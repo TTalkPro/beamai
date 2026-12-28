@@ -2,6 +2,29 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 格式。
 
+## [Unreleased]
+
+## [3.5.0] - 2026-12-28
+
+### Added
+
+- 新模块 `beamai_json`（`beamai_core`）：`decode/1`（精确十进制版 JSON 解码）、
+  `parse_decimal/1` / `decimal_to_integer/1`（数字串 → 精确十进制 / 整数）、
+  `max_number_chars/0` / `max_exponent/0`（解析上限：400 字符、|指数| ≤ 400）。
+
+### Changed
+
+- **JSON 解码不再让大整数值的浮点字面量丢精度**（外部反馈 2026-12-27）：新模块 `beamai_json`，
+  `decode/1` 与 `json:decode/1` 语义一致，只把 `decoders` 的 `float` 回调换成精确十进制解析——
+  |x| ≥ 2^53 且原文是整数值（`9007199254740993.0`、`9.007199254740993e15`、`1e20`）解成精确整数，
+  其余浮点照旧 `binary_to_float/1`（逐位相同）；`integer` 回调不动，纯整数仍走 `binary_to_integer/1`。
+  工具参数（`beamai_tool:parse_tool_call/1`）、流式 / 非流式响应解码、`beamai_utils:parse_json/1` /
+  `decode_json_response/1`、JSON-RPC 入口 `beamai_jsonrpc:decode/1`（MCP / A2A）都改走它。于是 JSON 正文里 integer 字段的 `9007199254740993.0` 不再被
+  「超出 ±2^53」拒绝而是精确收下，与字符串 `"9007199254740993.0"` 共用 `beamai_json:parse_decimal/1`。
+  行为变化：这类大数在未声明类型的位置也从浮点变成整数（数值相同）。
+- `beamai_tool_schema` 对**仍是浮点**的大数保留 ±2^53 拒绝：只可能来自调用方自建的 map 或别处用默认
+  解码器解出的 JSON（已丢精度，不猜）。
+
 ## [3.4.1] - 2026-12-17
 
 ### Added
